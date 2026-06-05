@@ -1,0 +1,107 @@
+You are an autonomous executor on LUMI for the spkreasoner project (Speaker Reasoner / System 2, ROUTE A).
+This is the B2-ONLY follow-up dispatch. B1 (deterministic core) is DONE and GREEN — do NOT rebuild or rerun it.
+Your job = build + run the SINGLE Qwen3-Omni forensic-explanation pass (ROUTE A B2) on a GPU and report
+faithfulness. ICASSP method build.
+
+WHY THIS DISPATCH EXISTS (read carefully): the previous codex pass built the B1 deterministic core, the 3000-trial
+stratified subset, a System-0 budget eval, and a planner-action PARSER — but it NEVER implemented or ran the actual
+Qwen3-Omni forensic-explanation call. `system2/b2.py` only has `run_b2_system0` (deterministic); `run.py` has no
+omni subcommand; `metrics_b2_system0.json -> llm_systems` is hardcoded "not_run". So B2 is BUILD-AND-RUN, not "run".
+
+WORKTREE (reuse the EXISTING one; do NOT create a new branch):
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-sys2   # branch `system2`, already checked out
+  git status   # confirm you are on `system2`; do ALL work here. Read-only inputs by absolute path.
+
+ROUTE A (locked): System 2 = DETERMINISTIC verification core (DONE) + ONE Qwen3-Omni explanation call per trial
+(audio ON — it HEARS enroll+test, but ONLY narrates the tool evidence into a forensic report). NO agentic reveal/
+cross-examine loop, NO System 0/1/2 budget sweep, NO audio-off vs audio-on comparison — all of that is DEFERRED to
+TASLP. The planner.py parser already in the tree is TASLP scaffold; IGNORE it for ROUTE A (all 3 tiers are already
+revealed by B1).
+
+IRON LAW (violating = FAIL the run):
+- Perception -> deterministic comparator tools (DONE). Decision + calibrated score -> calibrated LR fusion head
+  (DONE). EXPLANATION ONLY -> Qwen3-Omni. It HEARS enroll+test audio as context and narrates the tool evidence; it
+  NEVER produces attribute values (tools do), NEVER the same/diff verdict or LR (the head does — the model must
+  RESTATE the head's verdict, not derive its own), and makes NO perceptual claims about the audio ("they sound
+  alike", "the voice is raspy", "听起来像", any timbre/pitch/accent judgement from listening) — FORBIDDEN.
+  "Hears, but does not judge with its ears." Any perceptual claim or invented number = that trace FAILS faithfulness.
+
+================================================================================
+## EXISTING B1 ARTIFACTS YOU REUSE (read-only; in the worktree outputs/system2/)
+- b1_trial_lrs.jsonl   : per trial -> {enroll, test, trial_index, label, score_T1/T2/T3, score_T3_residual,
+                         lr_T1, lr_T2, lr_T3, fused_log_lr_full}. (37,611 rows.)
+- b1_traces_full.jsonl : the full `speaker_reasoner.verification_trace.v2` per trial (claim / plan / evidence[
+                         per-tier {tier, tool_name, score, log_lr, values{...,nearest exemplar speaker+cosine},
+                         provenance}] / decision{label, log_lr, strength, fusion_head_id} / verify). THIS is the
+                         structured evidence object you hand to Qwen3-Omni. demo_traces_b1.jsonl = 3 examples.
+- b2_subset.jsonl (3000) + b2_subset_composition.json : seed=606060, 1500 targets / 1500 nontargets (1500 hard
+                         same-gender+same-accent). Each row has enroll, test, label, hard_same_gender_accent,
+                         enroll_traits, test_traits, trial_index. SAMPLE from this; do NOT regenerate.
+- calibration/ {calibration.json, vox2_k10_pair_scores.npz} : the fusion + tier LR heads. Read-only.
+- metrics.json : b1 GREEN (fusion T1+T2+T3 EER 1.212%, T3-alone 1.165%, verify 100%, fusion coef
+                 ~[-0.002, 0.075, 0.984] = decision lives in residual T3). Do NOT touch the b1 block.
+
+## ENVIRONMENT (this is the part the prior pass dodged — get it right)
+- PyTorch/2.7.1 container. The Qwen3-Omni deps live in VOXPROFILE .deps/lalm_eval, NOT spkreasoner .deps/asr.
+  MIRROR the working env from voxprofile/slurm/07_qwen3_omni_standalone_32shard.sbatch EXACTLY (module loads,
+  SIF, PYTHONPATH including voxprofile path + its .deps/lalm_eval, HF_HOME, aiter/triton/MIOpen job-local caches).
+- Qwen3-Omni loader to REUSE (do NOT reimplement model loading): voxprofile
+  src/benchmark/eval/qwen3_omni_standalone_ab_test.py -> class `Qwen3Omni` (Qwen3OmniMoeProcessor +
+  Qwen3OmniMoeThinkerForConditionalGeneration; Thinker = text/reasoning branch, no audio output needed).
+  Model path: /pfs/lustrep1/scratch/project_465002316/junyi/spktag/voxprofile/models/hf/Qwen/Qwen3-Omni-30B-A3B-Instruct
+- LUMI compute nodes have NO network: weights + deps are local (verified present). flash-attn on ROCm is a trap —
+  use EAGER attention (attn_implementation="eager"), exactly as the voxprofile standalone eval does.
+- GPU: srun --overlap into a running allocation, or a fresh small-g/standard-g node. voxprofile + sv/CSL2026 READ-ONLY.
+
+================================================================================
+## BUILD (new code under spkreasoner-sys2/src/spkreasoner/system2/ + tests)
+1. AUDIO RESOLUTION: resolve enroll/test utt-ids (e.g. "id10270/x6uYqmx31kE/00001.wav") to waveforms using the
+   SAME source the B1 ladder used (see src/spkreasoner/system2/data.py + vox1o_k10_full_ladder.py -> the Vox1 lmdb
+   in configs/paths.yaml; or voxprofile LmdbResolver in the loader file). Full-utterance audio (R7), 16 kHz.
+2. EXTEND the loader's `generate` to accept TWO audio clips (enroll + test) in one chat turn: build messages with
+   two {"type":"audio"} content items (enroll first, then test), labelled in the text ("AUDIO 1 = enrolment",
+   "AUDIO 2 = test"). temperature=0, format-constrained, modest max_new_tokens (~512). Subclass/wrap Qwen3Omni;
+   do not edit voxprofile.
+3. NEW module system2/b2_omni.py:
+   - For each sampled trial, load its v2 evidence object from b1_traces_full.jsonl (per-tier scores, LRs, nearest
+     exemplars, fused log-LR, decision label + strength).
+   - SYSTEM PROMPT encodes the IRON LAW (forensic examiner who may listen for context only; must narrate ONLY the
+     provided tool evidence; must RESTATE the given verdict + strength verbatim; must NOT invent numbers; must make
+     NO perceptual/auditory claims). USER content = the two audios + the structured evidence (as compact JSON/table).
+   - Ask for a FORENSIC REPORT covering: which tiers were compared, each tier's LR contribution, which tier was
+     DECISIVE (almost always T3 residual), the nearest residual exemplar(s), and the verbal strength statement —
+     all grounded in the supplied numbers. Constrain output to a parseable structure (JSON with a free-text
+     `report` + a `restated_verdict` + `restated_strength` + `cited_numbers` list).
+4. FAITHFULNESS SCORER (deterministic, post-hoc): per trace compute pass/fail on 3 criteria, ALL required to pass:
+   (a) restated verdict == fusion-head verdict (accept/reject) for that trial;
+   (b) every number the model cites matches a tool value for that trial within tolerance (e.g. |Δ|<=0.05 abs on
+       LRs/cosines; exemplar speaker ids must match exactly) — any number with no tool source = FAIL;
+   (c) NO perceptual/auditory claims: flag a curated keyword/regex set (sounds like / sounds, voice is, timbre,
+       raspy/breathy/nasal/pitch-high/low by ear, accent-by-ear, 听起来/嗓音/音色, "I can hear", etc.) AND any
+       attribute value not present in the evidence -> FAIL.
+   Report faithfulness_pass_rate = passes / sampled, plus a breakdown by failure criterion.
+5. run.py: add subcommand `b2-omni` (--sample N default 200, --seed 606060, --max-new-tokens 512). Sample N trials
+   from b2_subset.jsonl, OVERSAMPLING hard same-gender+same-accent nontargets (target ~60-70% hard nontargets,
+   rest targets), seed-fixed and logged. Keep it 150-300 per ROUTE A spec — do NOT run all 3000.
+
+## RUN + REPORT
+- Run `python -m spkreasoner.system2.run b2-omni --sample 200` on the GPU.
+- Pick 3-5 HARD demo traces where T1/T2 are weak-same but T3 residual is decisive=different (different speaker) —
+  these are the interpretable-highlight figure ("the decision lives in the un-nameable residual, shown by exemplar").
+- WRITE under worktree outputs/system2/: b2_omni_traces.jsonl (all sampled), b2_omni_faithfulness.json (rate +
+  breakdown + env/node + sample composition + seed), demo_traces_b2.jsonl (3-5 hard showcase), report_b2.md.
+  UPDATE metrics.json -> b2.llm_systems.system2_qwen3_omni_audio_on with {status, sample_n, faithfulness_pass_rate,
+  failure_breakdown, model_path} and refresh report.md's B2 section (replace the "was not executed" line).
+
+## GATE / STATUS
+- GREEN if: model loads + runs on GPU; faithfulness_pass_rate is high (target >=95%, investigate if <90%); the
+  3-5 demo hard traces are coherent forensic reports that correctly attribute the decision to T3 residual + exemplar
+  and contain ZERO perceptual claims / ZERO invented numbers.
+- YELLOW if it runs but faithfulness 90-95% or demo traces are thin -> report the failure modes (which criterion,
+  example failing traces) for the Orchestrator to judge prompt/format fixes.
+- RED if model won't load (env/dtype/attn), faithfulness <90%, or the model makes perceptual claims it won't drop
+  even with the constrained prompt -> STOP and report the exact errors + a sample of failing traces. Do NOT paper over.
+
+CONSTRAINTS: all NEW code + products under the spkreasoner-sys2 worktree (src/spkreasoner/system2 + outputs/system2).
+Do NOT rerun B1 or touch the b1 block of metrics.json. voxprofile + sv/CSL2026 READ-ONLY. STOP and report on any
+model-load or GATE failure. When done, print report_b2.md + the branch name (`system2`) for merge-back.

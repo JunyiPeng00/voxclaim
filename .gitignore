@@ -1,0 +1,19 @@
+# Local environment overlay (extras installed via pip --target) — never commit
+.deps/
+.cache/
+# External code + downloaded model weights — never commit
+third_party/
+models/
+# Secrets
+secrets.env
+# Outputs / checkpoints / large artifacts
+outputs/
+*.pt
+*.safetensors
+*.ckpt
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.ipynb_checkpoints/

@@ -1,0 +1,32 @@
+A.5b STEP-0 is CONFIRMED GREEN: S_full AS-Norm (K=10, top300, SV-full / full-utterance) = 1.165% EER,
+within the 1.07% +/- 0.10 fuse. Root cause of the earlier discrepancy is confirmed: A.5 used 8s-truncated
+embeddings; SV eval must use FULL utterance (sv_trials.max_audio_seconds = null). Good catch.
+
+NOW COMPLETE A.5b: recompute the FULL verbalizability ladder under the corrected SV-full protocol + a
+consistent AS-Norm. The earlier A.5 ladder (S_T1 ~24% EER, S_resid 5.43%) was on 8s embeddings and is
+SUPERSEDED — do not reuse those numbers.
+
+Working dir: /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner. Env: PyTorch/2.7.1 + PYTHONPATH=.deps/asr:src
+(source env.sh; do NOT use .deps/reasoner or 2.6.0). GPU via local node or srun --overlap --jobid=<one of
+19039807 19039808 19039805 19039806 19039574 19039575 19039576 19039577 19025128 19025129 19025130 19025131>.
+
+STEPS:
+1. Use FULL-utterance embeddings everywhere (you already have cache/vox1o_trial_svfull_embeddings.npz for
+   trials; ALSO re-extract full-utterance embeddings for the disjoint named-direction-fitting set — NOT 8s).
+2. Refit the named-aligned directions: regress full-utterance emb -> [T1 categorical traits + T2=VQ25+F0]
+   on the disjoint set; recompute S_resid = full-utt emb orthogonal to the named directions. T2 = VQ25+F0
+   (NO rhythm; A.5c gate was RED). Keep VQ25/F0 on a consistent audio basis with the embeddings.
+3. Apply the SAME AS-Norm you validated (K=10, top300, mean-subtract, symmetric) CONSISTENTLY to all five
+   scorers: S_T1 / S_T2 / S_T12 / S_full / S_resid.
+4. Report the full 5-scorer table (EER / minDCF(0.01) / Cllr(min&actual) / AUC). Finalize the OPERATIONAL
+   headline: lead with EER/minDCF/Cllr; report all three verbalizability ratios (1-Cllr, AUC-excess,
+   EER-reduction) AND explicitly flag their divergence; note AUC overstates weak scorers at the saturated
+   end. State the operational one-liner from the real numbers (named+phonetic only reach X% EER /
+   minDCF ~ chance; full ~1.17%; residual carries the rest). Confirm the T2 gain (S_T1 vs S_T12) holds.
+5. GATE: GREEN if S_full stays ~1.07-1.17%, named-only is clearly weak (non-saturated), the verbalizability
+   story is consistent across operational metrics, and T2 gain holds -> headline finalized for ICASSP.
+
+Notes: K=10 cohort gives S_full 1.165% (vs paper 1.07%) — fine for the relative ladder; only redo with the
+paper's full VoxCeleb2 cohort if you want to nail 1.07 exactly. Products under
+outputs/verbalizability_vox1o_asnorm_k10_sv/. spktag/voxprofile and sv/CSL2026 are READ-ONLY. STOP and
+report on any failure. Write report.md with the final operational headline + GATE and print it.

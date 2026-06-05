@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spkreasoner"
+version = "0.0.1"
+description = "Evidence-grounded, forensic-style interpretable speaker reasoner (standalone; reads SpeakerCard-1M outputs as external read-only inputs)."
+requires-python = ">=3.12"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]

@@ -1,0 +1,47 @@
+You are an autonomous executor on the LUMI login node uan03 for the spkreasoner project.
+Working dir: /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner (git repo, trusted).
+
+TASK: Read docs/task_A5c_rhythm_probe_sharded.md and execute it end-to-end — obey its STEP-0 gate,
+DO-NOT-TOUCH rules, GATE criteria, and REPORT format. Goal: enrich T2 with a rhythm/disfluency probe
+and re-measure the Vox1-O verbalizability ladder; decide (GATE) whether to keep rhythm in the ICASSP T2.
+
+ENVIRONMENT (standardized on PyTorch/2.7.1):
+- `source env.sh` loads module PyTorch/2.7.1-rocm-6.2.4-python-3.12-singularity-20250827, sets $SIF and
+  PYTHONPATH=.deps/asr:src (the CLEAN overlay = qwen_asr + parselmouth + loralib).
+  Do NOT use .deps/reasoner (its numpy 2.4.6 shadows the container numpy and breaks `import torch` under 2.7.1).
+- Qwen3-ASR is already installed & import-verified: code third_party/Qwen3-ASR, weights
+  models/qwen3_asr/{Qwen3-ASR-1.7B, Qwen3-ForcedAligner-0.6B}, entry
+  `from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner`. You still MUST do the GPU inference STEP-0
+  (load + 1 EN utt -> word/char timestamps; prefer eager/sdpa attention, NO flash-attn; if it fails,
+  fall back to whisper-large-v3 with return_timestamps='word'). scripts/_verify_qwen3_asr.py is an import-level start.
+- GPU access: first check `singularity exec "$SIF" python3 -c "import torch;print(torch.cuda.is_available())"`.
+  If True (you are on a GPU node), run GPU steps locally. If False (login node), srun into a running
+  interactive allocation, e.g.:
+    srun --overlap --jobid=19039807 -n1 bash -lc 'cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && source env.sh >/dev/null 2>&1 && singularity exec "$SIF" python3 <script> <args>'
+  Available GPU jobids (standard-g, 8 MI250X each, running now):
+    19039807 19039808 19039805 19039806 19039574 19039575 19039576 19039577 19025128 19025129 19025130 19025131
+
+EXECUTION:
+1. Build scripts/rhythm_extract_shard.py (accepts --task-id/--num-tasks; sbatch calls it with those flags):
+   build the deduped utt list (Vox1-O 4708 from vox1_O_cleaned.kaldi + triplet 3000, dedupe+sort), select
+   shard idx % NUM_TASKS == TASK_ID, run ASR(word/char timestamps)+parselmouth-acoustic per the A.5c §5a
+   feature spec, write outputs/verbalizability_vox1o_rhythm/cache/rhythm.shard{TASK_ID}.jsonl (each line
+   {utt_id, features..., availability}). Audio: Vox1-O -> sv wav.scp/lmdb (wespeaker_vox1.lmdb); triplet -> voxprofile lmdb.
+2. STEP-0 (single TASK_ID=0 dry run on a GPU node): verify ASR engine + word/char timestamps, parselmouth,
+   and audio path resolution for BOTH Vox1-O and triplet utts. If STEP-0 fails on every engine, STOP and report.
+3. Run the full 64-shard extraction. slurm/rhythm_extract_64shard.sbatch targets small-g which may queue for
+   days; for speed you MAY instead distribute the 64 shards across the 12 interactive standard-g nodes via
+   srun --overlap (8 GPUs/node -> several shards per node concurrently). Either way produce all 64 shards
+   rhythm.shard{0..63}.jsonl. Verify full utt coverage, no overlap, no missing shard before Phase 2.
+4. PHASE 2 (after all 64 shards land): merge -> rhythm.jsonl; T2 := standardize(concat(VQ25, F0dyn, rhythm));
+   re-run the A.5 scorers (raw cosine, reuse src/spkreasoner/vox1o_verbalizability.py logic) for
+   S_T1/S_T2/S_T12/S_full/S_resid; report EER/minDCF/Cllr/AUC + the enriched(+rhythm) vs baseline(VQ25+F0)
+   T2 delta (S_T2 and S_T12) + rhythm availability distribution. (Optional: peek voxprofile outputs/reasoner/probe_cache for reusable features, but timestamps must come from Qwen3-ASR.)
+5. Emit the A.5c REPORT exactly per its §6 (STATUS GREEN/YELLOW/RED + GATE decision: keep rhythm in ICASSP T2?).
+
+CONSTRAINTS:
+- All NEW code under src/spkreasoner + scripts/; ALL products under outputs/verbalizability_vox1o_rhythm/.
+- spktag/voxprofile and sv/CSL2026/... are READ-ONLY (do not modify/delete anything there).
+- Prefer eager attention; do not build ROCm flash-attn.
+- STOP and report on any STEP-0 / GATE failure rather than forcing through.
+- When done, write a concise REPORT to outputs/verbalizability_vox1o_rhythm/report.md and print it.

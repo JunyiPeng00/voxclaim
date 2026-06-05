@@ -1,0 +1,79 @@
+You are an autonomous executor on LUMI optimizing the spkreasoner encoder-probe TRAINING THROUGHPUT.
+Frozen audio encoders + a small trainable MHFA/AAM head, online VoxCeleb2 training, 8 GPUs/node via 8 manual
+gloo processes. GOAL = faster steps/sec WITHOUT changing results. CORRECTNESS GATES BEFORE ANY SPEED CLAIM.
+
+⚠ DO NOT DISRUPT THE RUNNING EXPERIMENT: the 6-node encoder-probe run (jobs 19056912/910/911/895/894/893) is
+LIVE and we are waiting on its report. Work in an ISOLATED worktree, write test outputs to a SEPARATE dir, and
+do NOT modify outputs/encoder_probe_optimized/ or the running jobs.
+
+WORKTREE (isolate from the live run + the main tree):
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner
+  git worktree add ../spkreasoner-encopt -b encoder-probe-opt 2>/dev/null || (cd ../spkreasoner-encopt && git checkout encoder-probe-opt)
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-encopt
+  # edit + test HERE. Merge back only after correctness+speed verified.
+
+NODES for testing (srun --overlap into one; 8 GPUs/node = full 8-rank test on a single node):
+  srun -n 1 --overlap --pty --jobid=19039807 $SHELL   # (19039808 spare / for a 2nd model in parallel)
+  taskset -pc 0-64 $$
+ENV = mirror the launcher (KEEP 2.6.0 + voxprofile lalm_eval; the live run uses this — do NOT switch to 2.7.1):
+  module purge; module load LUMI; module load PyTorch/2.6.0-rocm-6.2.4-python-3.12-singularity-20250404
+  PYTHON_BIN=/user-software/venv/pytorch/bin/python ; PYTHONPATH=src:/pfs/.../spktag/voxprofile/.deps/lalm_eval
+  per-job-local caches (HOME/AITER/TRITON/TORCHINDUCTOR/MIOPEN under /tmp), like the launcher.
+
+FILES: src/spkreasoner/encoder_probe/{adapters.py, train_score.py} + scripts/encoder_probe_train_online_optimized_host.sh.
+
+================================================================================
+## OPT #1 (DOMINANT) — true batched encode_batch for the SERIAL adapters
+BaseAdapter.encode_batch (adapters.py:130) is a serial `[self.encode(w) for w...]`. Qwen3Omni/MiMo/Kimi/Salmonn
+fall back to it -> batch grows but they encode one item at a time. Qwen2/AF3 (HFWhisperStyleAdapter) are already
+true-batched — copy that pattern: ONE padded/packed feature batch -> ONE encoder forward -> split per item by length.
+- **Qwen3Omni first** (adapters.py:431-519): its audio tower already takes PACKED varlen (`feature_lens` + flattened
+  valid frames). Pack ALL items' valid frames + concatenated feature_lens -> ONE forward -> split each captured
+  per-layer [ΣT_out, dim] by the encoder's OUTPUT lengths (NOT input feature_lens — conv downsampling changes the
+  length; do NOT use the current global `min_frames` truncation in a batch, it would corrupt items). Prefer
+  `output_hidden_states=True` if the encoder supports it (drop the hooks); else keep hooks but split by output lens.
+- MiMo/Kimi/Salmonn (adapters.py:522/579/622): read each `encode()` + the underlying encoder/tokenizer batch API;
+  implement encode_batch = batched feature extraction + ONE forward + split by mask/length. If a model genuinely
+  cannot batch, leave it serial and SAY SO in the report.
+- **CORRECTNESS GATE (mandatory, single GPU, no dist)**: for a batch of 4-8 mixed-length utts, assert
+  encode_batch(...)[i] == encode(utt_i) per item, per layer, max-abs-diff small (fp16: <= 2e-2; padding/length
+  must NOT leak between items). If it fails, FIX before measuring speed. Add this as tests/test_encoder_batch_equiv.py.
+
+## OPT #2 (cheap, safe, all models) — kill per-step sync tax
+- average_gradients (train_score.py:254): replace the per-parameter D2H->all_reduce->H2D with ONE coalesced buffer:
+  flatten all head grads (torch._utils._flatten_dense_tensors) -> one .float().cpu() -> one gloo all_reduce ->
+  /world_size -> one .to(device) -> unflatten back. (Stay on gloo; this removes the per-tensor overhead, not the
+  bytes.) Keep numerics identical (assert averaged grads match the old per-param path on a 2-rank smoke).
+- loss sync (train_score.py:686): only materialize `float(loss.detach())` on log/save steps, not every step.
+
+## OPT #3 (big, safe-ish) — DataLoader workers (currently num_workers=0)
+train_score.py:663 `DataLoader(..., num_workers=0)`. WeSpeaker RIR/MUSAN augmentation in __getitem__ is CPU-heavy
+and serializes with the GPU. Set num_workers=6, pin_memory=True, persistent_workers=True, prefetch_factor=4.
+⚠ The augmentor opens REVERB/NOISE LMDB handles — LMDB handles do NOT survive fork. Add a worker_init_fn (or lazy
+per-worker init in the dataset) that (a) RE-OPENS the lmdb envs inside each worker, (b) re-seeds the augmentor per
+worker (seed + worker_id). Verify a few steps run without worker crashes / stale reads.
+
+## OPT #4 (after #1) — batch sweep, batched adapters only
+After #1, sweep local batch for throughput vs VRAM (rocm-smi). Qwen2 is stable at B64/VRAM-full -> test B80 at full
+8-rank (NOT B96 directly). For the newly-batched serial models, find a safe batch. Report VRAM headroom per model.
+
+## OPT #5 (STRETCH, low priority) — nccl/DDP (only after #2)
+Head is tiny (frozen encoder) so gloo-vs-nccl is sub-ms; #2 already captures most of it. Optionally try
+`--distributed-backend nccl` with NCCL_DEBUG=WARN on a single node (intra-node RCCL uses xGMI, not the network).
+If it hangs again, STAY on coalesced gloo and report the failure mode. Do NOT block on this.
+
+================================================================================
+## MEASUREMENT (separate test out-dir, e.g. outputs/encoder_probe_opt_test/)
+For 2 representative encoders — **qwen3_omni** (serial->batched, the big win) and **qwen2_audio** (already batched,
+isolates #2/#3) — run a SHORT fixed test: --max-steps 60 (skip first ~10 for warmup), measure median sec/step and
+steps/sec, BEFORE vs AFTER each opt (toggle via flags so you can attribute the gain). Use the launcher pattern but
+point --out-dir at the test dir. Report VRAM (rocm-smi) at the chosen batch.
+
+## REPORT (outputs/encoder_probe_opt_test/report.md; print it)
+- Correctness: encode_batch==encode max-abs-diff per model (PASS/FAIL); #2 grad-equivalence (PASS/FAIL).
+- Speedup table: per encoder, sec/step & steps/sec for {baseline, +#1, +#2, +#3} (+VRAM).
+- Which models got true-batched vs left serial (+why). Recommended config (batch, num_workers, backend).
+- STATUS GREEN/YELLOW/RED. GATE GREEN = correctness PASS on all touched models AND a real steps/sec gain.
+
+CONSTRAINTS: edit only in the worktree; test outputs under outputs/encoder_probe_opt_test/. voxprofile + sv READ-ONLY.
+**Do NOT touch the live 6-node run or its outputs/encoder_probe_optimized/.** STOP and report on any correctness FAIL.

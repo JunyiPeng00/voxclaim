@@ -1,0 +1,52 @@
+You are an autonomous executor on LUMI for the spkreasoner project.
+Working dir: /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner (git repo, trusted).
+
+TASK: Read docs/task_A5b_asnorm_finalize.md and execute it end-to-end — obey its STEP-0 gate, DO-NOT-TOUCH
+rules, GATE criteria, and REPORT format. Goal: apply the paper's AS-Norm consistently to all Vox1-O scorers,
+lock S_full to ~1.07% EER, and FINALIZE the operational verbalizability headline.
+
+CONTEXT — A.5c just finished (rhythm gate = RED): rhythm is NOT kept. The final phonetic tier is
+**T2 = VQ25 + F0 (no rhythm)**. Use that T2 here.
+
+ENVIRONMENT (standardized PyTorch/2.7.1; this task is light — no ASR, no array job):
+- `source env.sh` -> module PyTorch/2.7.1-rocm-6.2.4-python-3.12-singularity-20250827, $SIF, and
+  PYTHONPATH=.deps/asr:src (clean overlay). Do NOT use .deps/reasoner (numpy breaks torch under 2.7.1).
+  Do NOT default to 2.6.0 even if a global AGENTS.md suggests it — this project is standardized on 2.7.1.
+- Reuse A.5 cache: outputs/verbalizability_vox1o/cache/ (Vox1-O 4708 utt emb/vq25/f0) and the scorers in
+  src/spkreasoner/vox1o_verbalizability.py. Balanced ckpt + trial list per configs/paths.yaml / A.5 report.
+- GPU access: check `singularity exec "$SIF" python3 -c "import torch;print(torch.cuda.is_available())"`.
+  If True run locally; if False (login node) srun --overlap into a running interactive allocation, e.g.:
+    srun --overlap --jobid=19039807 -n1 bash -lc 'cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && source env.sh >/dev/null 2>&1 && singularity exec "$SIF" python3 <script> <args>'
+  GPU jobids: 19039807 19039808 19039805 19039806 19039574 19039575 19039576 19039577 19025128 19025129 19025130 19025131
+  (GPU is only needed if you must re-encode the VoxCeleb2 cohort; AS-Norm scoring itself is CPU.)
+
+AS-NORM — replicate the paper's recipe (the source of the 1.07% Vox1-O EER):
+- Reference: spktag/voxprofile/src/benchmark/eval/sv_trials.py — `topn_mean_std(emb, cohort, top_n)` +
+  `score_trials_with_asnorm(...)`: cohort minus mean_vec, L2-normalize, top_n highest cohort scores ->
+  mean/std -> symmetric (enroll+test) AS-Norm. cohort = VoxCeleb2 (`build_cohort_records(corpus="voxceleb2")`),
+  score_norm_method default "asnorm", top_n / max_sv_cohort_speakers from config.sv_trials. sv project ref:
+  /scratch/.../sv/CSL2026/wespeaker_hubert/wespeaker/bin/score_norm.py (same algo, top_n default 300).
+- PREFER reusing a cached cohort: search voxprofile outputs for `voxceleb2_cohort.pt` (e.g.
+  outputs/benchmark/.../sv_cache/voxceleb2_cohort.pt). If found, VERIFY it was encoded with the SAME balanced
+  ckpt (tab_main_ours_balanced) and matches embedding dim before reuse. Only re-encode if absent.
+
+EXECUTION:
+1. STEP-0 (sanity FUSE): apply replicated AS-Norm to S_full on Vox1-O -> EER must be ~1.07% (+/-0.1, paper
+   Tab.4 balanced). If you cannot reproduce it, STOP and report (check top_n / mean_vec / cohort corpus+size /
+   L2 timing against sv_trials.py). Do not proceed on a wrong AS-Norm.
+2. Apply the SAME AS-Norm consistently to all 5 scorers S_T1 / S_T2 / S_T12 / S_full / S_resid (each scorer
+   normalized by its own score distribution vs the same cohort; raw-feature scorers use their own scoring fn
+   on the cohort representations). T2 = VQ25+F0 (no rhythm).
+3. Re-report the main table (5 scorers x EER/minDCF(0.01)/Cllr(min&actual)/AUC), with a raw-vs-asnorm
+   comparison for at least S_full/S_resid.
+4. Finalize the OPERATIONAL headline (NOT a single AUC %): lead with EER/minDCF/Cllr; report all three
+   verbalizability ratios (1-Cllr, AUC-excess, EER-reduction) AND explicitly flag their divergence; note AUC
+   overstates weak scorers at the saturated end. State the operational one-liner per real numbers
+   ("named+phonetic only reach X% EER / minDCF~chance; full 1.07%; residual carries the rest").
+5. Re-confirm the T2 gain (S_T1 vs S_T12) still holds under AS-Norm.
+
+CONSTRAINTS:
+- NEW code under src/spkreasoner + scripts/; products under outputs/verbalizability_vox1o_asnorm/.
+- spktag/voxprofile and sv/CSL2026/... are READ-ONLY.
+- STOP and report on STEP-0 / GATE failure rather than forcing through.
+- When done, write outputs/verbalizability_vox1o_asnorm/report.md per the A.5b REPORT format and print it.

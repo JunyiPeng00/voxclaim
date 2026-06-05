@@ -1,0 +1,71 @@
+You are an autonomous executor on LUMI for the SpeakerCard / spkreasoner project.
+Goal (mechanistic): probe each open audio-LLM AUDIO ENCODER for speaker identity (SV) to localize WHERE
+speaker info is lost — in the encoder (likely) or the LLM reasoning. Compare to the dual-encoder
+WavLM-MHFA reference: Vox1-O EER = 1.165% (SV-full + AS-Norm). This welds the "Speaker Reasoner" thesis:
+audio LLMs can't perceive fine speaker identity because their encoders are speaker-invariant -> so the
+reasoner must NOT let the LLM perceive (tools perceive; LLM only orchestrates).
+
+NODES (6 empty, one ENCODER per node): 19056912 19056910 19056911 19056895 19056894 19056893
+Run via: srun --overlap --jobid=<JID> -n1 bash -lc '<cmd>' (8 MI250X/node). Assign one model per node;
+check which models load before committing all 6.
+
+NODE SETUP (per node — important for throughput AND to avoid the "all workers see GPU 0" bug that hit A.5c):
+- After attaching to the node, widen CPU affinity: `taskset -pc 0-64 $$`.
+- USE ALL 8 GPUs/node. The heavy part is frozen-encoder feature extraction over VoxCeleb2 (+ Vox1-O):
+  parallelize it across 8 workers, ONE PER GPU, with EXPLICIT per-worker binding `ROCR_VISIBLE_DEVICES=<i>`
+  (i=0..7), each worker doing a 1/8 shard of utterances; then train the MHFA+SV head on the cached features.
+  Do NOT spawn 8 workers without explicit per-worker GPU binding — they will all land on GPU 0 (A.5c deviation).
+
+OPEN MODELS to probe (closed Gemini/GPT excluded — no encoder access; they stay forced-choice only):
+  Qwen2-Audio-7B, Audio-Flamingo-3, MiMo-Audio-7B, Kimi-Audio-7B, Qwen3-Omni-30B, (optional) SALMONN.
+  LOADERS already exist in voxprofile: src/benchmark/eval/{qwen2_audio,mimo_audio,kimi_audio,salmonn,
+  qwen3_omni}_standalone_ab_test.py and audio_flamingo_forced_choice.py — reuse them to load each model and
+  reach its audio encoder. Per-model representation:
+   - Whisper-style encoders (Qwen2-Audio / Audio-Flamingo / SALMONN): use per-layer hidden states (stack).
+   - codec/tokenizer models (MiMo / Kimi): use the CONTINUOUS encoder features BEFORE quantization (NOT discrete tokens).
+   - Qwen3-Omni: its audio (AuT) encoder per-layer states.
+
+ENVIRONMENT (per-model deps differ): the LALM model deps live in voxprofile's env, NOT spkreasoner's
+.deps/asr. Use voxprofile's working setup for each LALM (its .deps/lalm_eval + the standalone loaders'
+import path). The MHFA training + augmentation + Vox1-O SV scoring come from voxprofile:
+  src/benchmark/{train.py, model.py, augmentation.py, dataset.py} and src/benchmark/eval/sv_trials.py.
+Container: PyTorch/2.7.1 (or whatever the loader needs). spktag/voxprofile and sv/CSL2026 are READ-ONLY;
+write all new code + outputs under spkreasoner/ (src/spkreasoner + scripts + outputs/encoder_probe/).
+Use per-array job-local caches (HOME/AITER/TRITON/TORCHINDUCTOR/MIOPEN -> /tmp) to avoid JIT lock contention.
+
+REFERENCE recipe to match (the WavLM-MHFA 1.165% baseline used this):
+  frozen backbone + MHFA pooling + SV head, trained on VoxCeleb2 with WeSpeakerWaveformAugmentor
+  (RIR reverb + MUSAN noise, aug_prob=0.6, 4s random chunks = random_chunk_samples 64000, spec_aug/speed_perturb off),
+  evaluated on Vox1-O FULL utterance + AS-Norm (K cohort, top300). Reuse this EXACT recipe per encoder so the
+  only thing that differs is the encoder -> fair controlled swap.
+
+STEP-0 GATE (before committing all 6 nodes; do on 1 node):
+  (a) one LLM encoder loads and yields per-layer (or continuous) features for 1 utterance;
+  (b) reproduce the WavLM-MHFA reference ~1.165% Vox1-O EER with the harness (sanity that scoring is aligned).
+  If (b) fails, STOP and report (scoring/AS-Norm misaligned). If a given encoder can't yield continuous
+  features, record it as "unprobeable" and skip — do not block the others.
+
+EXECUTION (per encoder, on its node):
+1. PHASE 1 (cheap lower-bound, fast): frozen encoder features -> best-layer and mean-pool -> cosine SV on
+   Vox1-O (+ AS-Norm) -> EER. Quick signal of how much speaker info survives, no training. Report per encoder.
+2. PHASE 2 (rigorous): train MHFA + SV head on the FROZEN encoder on VoxCeleb2 with the reference recipe
+   (RIR+MUSAN aug_prob0.6, 4s chunks) -> Vox1-O full-utt + AS-Norm EER. This is the apples-to-apples number
+   vs WavLM 1.165%.
+3. LAYER-WEIGHT analysis: record the learned MHFA layer weights per encoder -> figure "which layers carry
+   speaker info" (expect WavLM peaks mid/early layers; Whisper-style flat/suppressed).
+
+PART B (cheap, optional, can share a node): CLAP concept-probe of OUR dual-encoder audio embedding.
+  Train light linear (+MLP) heads from the dual-encoder audio embedding to (a) each of the 10 expert probe
+  labels (cached in voxprofile outputs/reasoner/probe_cache + outputs/probes) and (b) identity (SV).
+  Report per-attribute decodability (acc/F1) -> expect stable TRAITS (gender/age/accent/pitch/timbre) decode
+  well, utterance STATES (emotion/channel/environment/rate) decode poorly (SV embedding is state-invariant).
+  This is the "named info in the embedding" figure for verbalizability.
+
+REPORT (write outputs/encoder_probe/report.md + metrics.json, print):
+- Main table: {WavLM-MHFA 1.165% ref} + each open encoder -> Phase1 (best-layer/mean cosine) EER, Phase2 (MHFA) EER/minDCF/Cllr; which were unprobeable.
+- Layer-weight figure data per encoder.
+- Part B: per-attribute decodability (trait vs state) + identity.
+- One-liner conclusion (bottleneck = speaker-invariant encoder?) and GATE: does it support "audio LLMs can't perceive fine speaker identity at the encoder"?
+
+CONSTRAINTS: voxprofile + sv READ-ONLY; new code/outputs under spkreasoner/. STOP+report on STEP-0 failure or
+if >half the encoders are unprobeable. Prefer eager attention; do not build ROCm flash-attn.

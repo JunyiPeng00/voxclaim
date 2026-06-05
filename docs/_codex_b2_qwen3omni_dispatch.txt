@@ -1,0 +1,77 @@
+You are an autonomous executor on LUMI for the spkreasoner Speaker Reasoner — PHASE B2 ONLY (ROUTE A).
+B1 (deterministic verification core) is ALREADY DONE & GREEN. Your job = the single-Qwen3-Omni forensic
+explanation pass + faithfulness, sharded across 12 GPU nodes, then merge.
+
+WORKTREE (B1 lives here; do all work here):
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-sys2 2>/dev/null \
+    || (cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && git worktree add ../spkreasoner-sys2 system2 && cd ../spkreasoner-sys2)
+  # B1 artifacts already present: outputs/system2/{metrics_b1.json, b1_trial_lrs.jsonl, b1_traces_full.jsonl,
+  #   b2_subset.jsonl, b2_subset_composition.json, calibration/}. VERIFY they exist & GREEN; do NOT recompute B1.
+
+CONTEXT (read first):
+- DESIGN SPEC: spktag/voxprofile/memory/project-speaker-reasoner.md → "## System 2 ... spec" (ROUTE A override).
+- ROUTE A: System 2 = deterministic core (done) + ONE Qwen3-Omni call per trial (audio ON: it HEARS enroll+test
+  but ONLY narrates the tool evidence into a forensic report). NO agentic loop, NO System 0/1/2 sweep (those = TASLP).
+- B1 per-trial outputs (REUSE; do NOT recompute): outputs/system2/b1_trial_lrs.jsonl + b1_traces_full.jsonl carry,
+  per trial: per-tier values + calibrated LRs (T1,T2,T3) + nearest exemplar id + fused verdict + strength.
+- b2_subset.jsonl (3000 trials, hard-oversampled; composition in b2_subset_composition.json) = the eval set here.
+
+IRON LAW (violating = fail):
+- Perception -> tools. Decision + calibrated score -> the B1 fusion head. EXPLANATION ONLY -> Qwen3-Omni.
+  It HEARS enroll+test audio as context and narrates the tool evidence; it NEVER invents attribute values,
+  NEVER the same/diff verdict, and makes NO perceptual claim about the audio ("they sound alike" = FORBIDDEN).
+  "Hears, but does not judge with its ears."
+
+ENVIRONMENT (verified): PyTorch/2.7.1 + PYTHONPATH=.deps/asr:src (source env.sh). Container transformers 4.57.6
+already has `Qwen3OmniMoeProcessor` + `Qwen3OmniMoeThinkerForConditionalGeneration`. Weights local:
+/pfs/lustrep1/scratch/project_465002316/junyi/spktag/voxprofile/models/hf/Qwen/Qwen3-Omni-30B-A3B-Instruct.
+.deps/lalm_eval NOT needed. Load via the transformers classes (or port voxprofile's ~30-line qwen3_omni_standalone
+`Qwen3Omni` class using the Thinker; do NOT import voxprofile). voxprofile + sv/CSL2026 READ-ONLY.
+Audio for Vox1-O utts: sv wav.scp / lmdb (wespeaker_vox1.lmdb) — load 16k mono per utt.
+
+================================================================================
+## STEP-0 (single node, before sharding): GPU smoke
+- srun --overlap --jobid=19056893 -n1 bash -lc 'cd .../spkreasoner-sys2 && source env.sh >/dev/null 2>&1 &&
+    env PYTHONPATH="$PWD/.deps/asr:$PWD/src" singularity exec "$SIF" python3 scripts/b2_qwen3omni_shard.py --smoke'
+- Smoke = load Qwen3-Omni Thinker (device=cuda) + ONE generate on one (enroll,test) pair + that trial's B1
+  evidence -> non-empty forensic text that parses. You MUST get Qwen3-Omni running; do NOT mark `not_run`.
+  Only if it truly fails to GPU-load after a real attempt: report the exact error, then fall back to Qwen2-Audio-7B
+  (note the swap) — never silently skip.
+
+## SHARDED B2 RUN (12 nodes; one shard per node)
+- scripts/b2_qwen3omni_shard.py --task-id <i> --num-tasks 12 : reads b2_subset.jsonl, selects shard idx%12==i,
+  for each trial builds [enroll audio, test audio, structured B1 evidence] -> ONE Qwen3-Omni call -> forensic
+  report; writes outputs/system2/b2_shards/b2.shard{i}.jsonl (per line: trial_id, llm_report, parsed fields,
+  faithfulness checks). temp=0, format-constrained.
+- Node↔shard map (NUM_TASKS=12, idx%12):
+    0 ->19056893  1 ->19039807  2 ->19039805  3 ->19039806  4 ->19039574  5 ->19039575
+    6 ->19039576  7 ->19039577  8 ->19025128  9 ->19025129 10 ->19025130 11 ->19025131
+  Per node:
+    srun --overlap --jobid=<JID> -n1 bash -lc 'cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-sys2 \
+      && source env.sh >/dev/null 2>&1 \
+      && env PYTHONPATH="$PWD/.deps/asr:$PWD/src" singularity exec "$SIF" \
+         python3 scripts/b2_qwen3omni_shard.py --task-id <i> --num-tasks 12'
+
+## FORENSIC-REPORT PROMPT (per trial, to Qwen3-Omni, audio ON)
+- Inputs: enroll audio + test audio + the trial's B1 structured evidence (per-tier values + LR1/LR2/LR3 +
+  nearest_exemplar + fused log-LR + verdict + strength). Instruct it to write a court-style forensic report:
+  which tiers were compared, each tier's LR contribution, WHICH TIER WAS DECISIVE (often T3 residual), the
+  nearest exemplar, and a verbal strength statement matching the fused verdict. EXPLICITLY forbid: inventing any
+  number, stating the verdict as its own judgement, or any "they sound (a)like" perceptual claim.
+
+## MERGE + FAITHFULNESS (single node, after all 12 shards land)
+- Merge b2.shard{0..11}.jsonl -> b2_all.jsonl (verify full coverage of b2_subset, no dup/missing).
+- Faithfulness pass rate over all trials = fraction passing ALL of: (a) LLM-stated verdict == B1 fusion verdict;
+  (b) every number the report cites matches the tools (within tolerance); (c) NO fabricated value and NO
+  perceptual audio claim (any -> fail). Report overall + per failure-type counts.
+- Pick 3-5 HARD demo trials (T1/T2 weak-same but T3 residual decisive=different) as showcase forensic traces.
+
+## REPORT (outputs/system2/report_b2.md + metrics_b2.json; print it)
+- STATUS GREEN/YELLOW/RED. Faithfulness pass rate (+ failure breakdown). 3-5 demo forensic traces (verbatim).
+- Engine used (Qwen3-Omni vs fallback) + node/shard completion. Tie traces to the verbalizability headline
+  (decision lives in the un-nameable T3 residual, shown by the nearest exemplar).
+- GATE: GREEN if Qwen3-Omni ran, faithfulness is high (target >=95%), and demo traces are coherent + contain
+  zero perceptual claims.
+
+CONSTRAINTS: NEW code under spkreasoner-sys2/scripts + src/spkreasoner; products under outputs/system2/.
+voxprofile + sv/CSL2026 READ-ONLY; reuse B1 outputs read-only. STOP and report on STEP-0 / GATE failure.

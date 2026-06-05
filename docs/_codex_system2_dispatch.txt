@@ -1,0 +1,97 @@
+You are an autonomous executor on LUMI for the spkreasoner project (Speaker Reasoner / System 2, ROUTE A).
+ICASSP method build. Work in an ISOLATED git worktree to run in parallel with the encoder-probe codex.
+
+ROUTE A (locked): ICASSP System 2 = DETERMINISTIC verification-reasoner core + ONE Qwen3-Omni explanation call
+per trial (audio ON — it HEARS the pair, but only narrates the tool evidence into a forensic report). The
+agentic reveal/cross-examine LOOP + the System 0/1/2 budget sweep are DEFERRED to TASLP — do NOT build them here.
+Keeping Qwen3-Omni (not a text LLM) = model continuity with TASLP (same model; audio-off=System1 / audio-on=
+System2 later) + the "examiner who listened" framing. Substantive verdict is deterministic; audio adds framing,
+not decisions.
+
+WORKTREE SETUP (first):
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner
+  git worktree add ../spkreasoner-sys2 -b system2 2>/dev/null || (cd ../spkreasoner-sys2 && git checkout system2)
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-sys2
+  # do ALL work here. Read-only inputs (R8/A.6 caches, voxprofile) by absolute path.
+
+CONTEXT (read first):
+- DESIGN SPEC: spktag/voxprofile/memory/project-speaker-reasoner.md → "## System 2 verification reasoner 设计 spec"
+  (note the ROUTE A override at its top).
+- Substrate (FINAL, read-only, MAIN repo /pfs/.../spkreasoner/outputs/): R8 corrected pitch/F0 + full-utterance
+  Vox1-O trial embeddings + VoxCeleb2 K10 cohort + AS-Norm machinery (verbalizability_vox1o_pitchfix/ +
+  verbalizability_vox1o_asnorm_k10_sv/ + A.6 LTF cache verbalizability_vox1o_ltf_ltas/).
+  Scorer code: src/spkreasoner/vox1o_k10_full_ladder.py + ltf_ltas.py.
+- Reasoner skeleton to PORT (do NOT import voxprofile): voxprofile src/reasoner/{schema,verifier}.py.
+- Sanity targets: S_full 1.165% EER; S_resid 4.586%; T2(+LTF) S_T12 18.42%; named near-chance (Cllr≈1.0).
+
+IRON LAW (violating = fail):
+- Perception -> deterministic comparator tools. Decision + calibrated score -> calibrated LR fusion head.
+  EXPLANATION ONLY -> Qwen3-Omni. It HEARS enroll+test audio as context and narrates the tool evidence; it
+  NEVER produces attribute values (tools do), NEVER the same/diff score (the head does), and makes NO perceptual
+  claims about the audio ("they sound alike" is forbidden). "Hears, but does not judge with its ears."
+
+ENVIRONMENT: PyTorch/2.7.1 + PYTHONPATH=.deps/asr:src (source env.sh). **Qwen3-Omni runs in THIS SAME env**
+(VERIFIED 2026-06-05: container transformers 4.57.6 already exposes `Qwen3OmniMoeProcessor` +
+`Qwen3OmniMoeThinkerForConditionalGeneration`; weights local at
+`/pfs/.../spktag/voxprofile/models/hf/Qwen/Qwen3-Omni-30B-A3B-Instruct` (26 files)). **.deps/lalm_eval NOT needed.**
+Load via the transformers classes directly (or PORT voxprofile's ~30-line qwen3_omni_standalone loader — class
+`Qwen3Omni` using the Thinker; do NOT import voxprofile). voxprofile + sv/CSL2026 READ-ONLY. GPU via local node
+or srun --overlap into a running allocation.
+
+================================================================================
+## PHASE B1 — Deterministic verification-reasoner core (GATE; no LLM)
+0. **B1 IS ALREADY DONE & GREEN** in the worktree (spkreasoner-sys2/outputs/system2/metrics_b1.json: fusion EER
+   1.212%, faithfulness 100%, fusion coefs T1≈0/T2 0.075/T3 0.984). VERIFY those artifacts exist & GREEN, then
+   **SKIP B1 rebuild and go straight to B2.** (Steps 1-5 below are the spec for reference / re-run only if missing.)
+1. SV trial type: (enroll_utt, test_utt) + claim "same speaker?". Eval on Vox1-O cleaned trials (37,611);
+   calibrate per-tier LRs on VoxCeleb2 same/diff trials.
+2. Per-tier comparator tools, each (enroll,test)->features-> CALIBRATED log-LR = log P(score|same)/P(score|diff),
+   logistic-calibrated on VoxCeleb2 (Brümmer-style; reuse AS-Norm/calibration in vox1o_k10_full_ladder.py):
+   - compare_T1: categorical traits (gender/age/accent/MULTITOOL-pitch from R8) -> LR1
+   - compare_T2: phonetic style (VQ25 + robust CREPE F0 + LTF) -> LR2   (LTAS optional/marginal)
+   - compare_T3: residual-subspace embedding cosine (AS-Norm) + NEAREST EXEMPLAR id -> LR3
+3. Calibrated LR fusion head: total log-LR = fuse(LR1,LR2,LR3) (logistic/sum, calibrated) -> graded strength of
+   evidence (NOT binary; keep a binary threshold for EER). Replaces binary protocol_decision (keep compat).
+4. Trace schema v2 (port voxprofile reasoner): claim / plan(fixed: reveal T1,T2,T3) / evidence(+`residual` type:
+   continuous LR + exemplar) / decision / verify. verify_trace: decision consistent with per-tier LRs; every
+   value traces to a tool.
+5. EVAL on Vox1-O 37,611: 3-tier fusion EER + Cllr(min/actual). SANITY: fusion EER ~1.1-1.3% (T3 dominates ->
+   near full-embedding 1.165%); if wildly off, STOP and report (calibration/feature bug). Report per-tier LR
+   stats + the fixed reveal-all verdict.
+
+B1 GATE: GREEN if fusion EER ~1.1-1.3% + sane Cllr + verify_trace passes. If RED -> STOP and report.
+
+================================================================================
+## PHASE B2 — Single Qwen3-Omni forensic explanation (ROUTE A; after B1 GREEN)
+0. STEP-0 SMOKE (on a GPU node): load Qwen3-Omni Thinker + run ONE generate on one (enroll,test) pair + dummy
+   evidence -> non-empty text. B1 ALREADY ran (worktree spkreasoner-sys2/outputs/system2/) so reuse its
+   precomputed per-trial evidence/LRs/exemplars/verdict (b1_trial_lrs.jsonl, b1_traces_full.jsonl) — do NOT
+   recompute the deterministic core. You MUST actually run Qwen3-Omni this pass; do NOT mark it `not_run`.
+   If Qwen3-Omni fails to GPU-load after a real attempt, report the exact error (and only then may you fall back
+   to Qwen2-Audio-7B, noting the swap) — do NOT silently skip.
+1. For a trial, the B1 deterministic core computes ALL of: per-tier values + calibrated LRs + nearest exemplar +
+   fused verdict + strength. Then make ONE Qwen3-Omni call (audio ON: enroll+test audio + the structured
+   evidence; temp=0, format-constrained) that writes the forensic-report trace: which tiers, their LR
+   contributions, which tier was decisive (often T3 residual), the nearest exemplar, and a verbal strength
+   statement. NO reveal loop (all 3 tiers already revealed). The LLM must NOT invent values, the verdict, or
+   perceptual claims about the audio.
+2. FAITHFULNESS: run B2 on a modest sample (150-300 trials, seed-fixed, oversample hard same-gender/same-accent
+   nontargets) and report a faithfulness pass rate = (a) LLM stated verdict == fusion-head verdict, (b) all cited
+   numbers match the tools, (c) NO fabricated values / NO perceptual audio claims (flag & fail any).
+3. Pick 3-5 HARD demo trials (T1/T2 weak-same but T3 residual decisive=different) as the showcase forensic
+   traces (the interpretable-highlight figure).
+- DO NOT build (-> TASLP): agentic reveal/cross-examine loop, System 1 (audio-off) vs System 2 (audio-on) budget
+  sweep, cross-lingual CN-Celeb, human trace eval, orchestrator LoRA-SFT.
+
+================================================================================
+## METRICS / REPORT (outputs/system2/ under the worktree; note final paths)
+- B1: 3-tier fusion EER/Cllr (≈1.165% target) + per-tier LR table + verify_trace pass rate.
+- B2: faithfulness pass rate (verdict==head, numbers==tools, no perceptual/fabricated claims) + 3-5 demo
+  forensic traces (Qwen3-Omni, audio-on).
+- STATUS GREEN/YELLOW/RED + GATE: is the Speaker Reasoner interpretable + calibrated + FAITHFUL (Omni's report
+  matches the deterministic evidence and contains no perceptual claims), with fusion ≈ full-embedding (1.165%)?
+  Tie traces to the verbalizability headline (decision lives in the un-nameable residual, shown by exemplar).
+
+CONSTRAINTS: All NEW code + products under the spkreasoner-sys2 worktree (src/spkreasoner + outputs/system2).
+voxprofile + sv/CSL2026 READ-ONLY; reuse R8/A.6 caches read-only. STOP and report on any STEP/GATE failure.
+When done, print the report + the worktree branch name for merge-back.

@@ -1,0 +1,24 @@
+# External, READ-ONLY inputs from the SpeakerCard-1M project (spktag/voxprofile).
+# spkreasoner does not import voxprofile code; it only reads these artifacts.
+# Verify with `ls`/`wc -l` before use (disk-truth over config).
+
+voxprofile_root: /pfs/lustrep1/scratch/project_465002316/junyi/spktag/voxprofile
+
+# Canonical SpeakerCard manifests (line counts as of 2026-06-04).
+cards:        ${voxprofile_root}/manifests/clean_speaker_cards_pitch_v2_hf_nli_identity_v2.jsonl   # 56692
+cf_cards:     ${voxprofile_root}/manifests/counterfactual_cards_identity_v2.jsonl                  # 220405
+triplets_train: ${voxprofile_root}/manifests/triplets_train_pitch_v2_hf_nli_technical_vox2dev_train_vox1k.jsonl  # 189201
+triplets_val:   ${voxprofile_root}/manifests/triplets_val_pitch_v2_hf_nli_technical_vox2dev_train_vox1k.jsonl    # 747
+triplets_test:  ${voxprofile_root}/manifests/triplets_test_pitch_v2_hf_nli_technical_vox2dev_train_vox1k.jsonl   # 3000
+
+# Trained dual-encoder (WavLM-Base+MHFA x BGE-M3) checkpoints: 7 last.pt.
+# Use the "balanced" one (paper Tab.4: CF 93.84 / Hard 72.53); identify via phase_4 summary.
+dualenc_ckpt_dir: ${voxprofile_root}/outputs/benchmark/pitch_v2_hf_nli_identity_v2_clean_paper_full
+
+# Audio (LMDB) and the voice-quality model used by the timbre probe (25-dim).
+lmdb_audio:   ${voxprofile_root}/dataset/lmdb
+hf_models:    ${voxprofile_root}/models   # WavLM, BGE-M3, voice-quality, MiMo, etc.
+
+# Container image (set by `module load PyTorch/2.7.1-...`; $SIF in env.sh).
+# Local outputs (kept inside this repo; gitignored).
+local_outputs: outputs

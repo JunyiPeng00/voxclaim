@@ -1,0 +1,47 @@
+You are an autonomous executor on LUMI for the spkreasoner project.
+Working dir: /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner (git repo, trusted).
+
+TASK (R8 — pitch/F0 consistency fix): A.5b finished GREEN but its T1 pitch is DEGENERATE and its T2 F0 is
+Praat-only. CONFIRMED on disk: T1 pitch_level is 74% high/very_high while the corpus is 69% MALE and the
+actual F0 median is 129 Hz (male range) -> the basic single-tool probe_pitch has an octave-doubling collapse.
+The project long ago fixed this with the 3-system multitool pitch, but A.5b read the OLD probe_pitch. Fix both,
+recompute the SV-full + AS-Norm ladder, and produce the FINAL (honest-pitch) ICASSP numbers.
+
+WHAT TO FIX:
+- T1 pitch_level -> use the CANONICAL multitool pitch = voxprofile probe_pitch_multitool (MultiToolPitchProbe;
+  Praat + CREPE + RMVPE consensus median; src/probes/probe_pitch_multitool.py + audit_pipeline/utils/f0_extractors.py).
+  FIRST check whether canonical multitool pitch already exists for these utts (voxprofile probe_index /
+  outputs/reasoner/probe_cache / the cards' pitch_level) and REUSE it; only re-run the multitool for utts not covered.
+- T2 F0 dynamics -> recompute the F0 CONTOUR with an octave-robust method (CREPE/torchcrepe, or the multitool's
+  CREPE/RMVPE per-frame F0), floor 75 / ceil 500; recompute mean/std/range/p05/p95/declination/delta on it.
+  Do NOT use Praat-only to_pitch (the current octave-error-prone path).
+
+ENVIRONMENT (2.7.1 + .deps/asr; source env.sh; NOT .deps/reasoner / NOT 2.6.0). PREP may reuse voxprofile code
+(MultiToolPitchProbe / F0Extractors) to compute the canonical pitch; the ladder re-scoring is pure spkreasoner.
+If a multitool dependency (torchcrepe / RMVPE weights) is missing in 2.7.1, install into .deps/asr ON A LOGIN NODE
+(compute nodes have no internet) or report — do NOT silently fall back to the broken probe_pitch.
+
+PARALLELIZE the pitch/F0 (re)extraction over 10 shards across the 10 running interactive nodes
+(NUM_TASKS=10, shard = idx % 10), one per node via srun --overlap, then MERGE:
+  shard 0 -> 19039807   1 -> 19039805   2 -> 19039806   3 -> 19039574   4 -> 19039575
+  shard 5 -> 19039576   6 -> 19039577   7 -> 19025129   8 -> 19025130   9 -> 19025131
+  srun --overlap --jobid=<JID> -n1 bash -lc 'cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && source env.sh >/dev/null 2>&1 && env PYTHONPATH="$PWD/.deps/asr:$PWD/src" singularity exec "$SIF" python3 scripts/pitch_f0_fix_shard.py --task-id <i> --num-tasks 10'
+
+EXECUTION:
+1. (Re)compute multitool pitch_level + robust F0-dynamics for the 7708 utts (Vox1-O 4708 + triplet 3000),
+   reusing the A.5b utt list / audio resolution. Write outputs/verbalizability_vox1o_pitchfix/cache/.
+2. SANITY: print the NEW pitch_level distribution. It must be HEALTHY — roughly tracking gender (69% male ->
+   most pitch low/mid, NOT 74% very_high). If it is still ~degenerate, STOP and report (multitool not applied).
+3. Re-run the 5-scorer ladder under SV-full + AS-Norm by REUSING A.5b machinery (vox1o_k10_full_ladder.py +
+   the full-utterance embeddings/cohort already in outputs/verbalizability_vox1o_asnorm_k10_sv/ — do NOT
+   re-extract embeddings). Refit the named-aligned directions with the corrected T1 pitch + T2 F0; recompute
+   S_T1 / S_T2 / S_T12 / S_resid (S_full unchanged, include for reference).
+4. REPORT (write outputs/verbalizability_vox1o_pitchfix/report.md and print): corrected 5-scorer table
+   (EER/minDCF/Cllr/AUC); DELTA vs the broken-pitch A.5b numbers (esp. S_T1 Cllr 0.9977 -> ?, S_T12); the
+   new pitch_level distribution; the FINAL operational headline (lead EER/minDCF/Cllr; 3 verbalizability ratios
+   + flag divergence; no single AUC %); confirm T2 gain (S_T1 vs S_T12) holds.
+5. GATE: GREEN if pitch distribution is healthy, S_full stays ~1.07-1.17%, named is still weak but with honest
+   pitch (report how much S_T1 recovered), and the verbalizability story holds across operational metrics.
+
+CONSTRAINTS: NEW code under src/spkreasoner + scripts/; products under outputs/verbalizability_vox1o_pitchfix/.
+spktag/voxprofile and sv/CSL2026 are READ-ONLY. STOP and report on any STEP-0 / GATE failure.

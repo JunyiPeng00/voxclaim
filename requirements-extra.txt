@@ -1,0 +1,9 @@
+# Extra packages layered on top of the LUMI PyTorch container via `pip --target`.
+# KEEP THIS MINIMAL: list ONLY packages that `scripts/check_missing.py` reports
+# as MISSING inside the container. torch / torchaudio / numpy are provided by the
+# container and must NOT be pinned here.
+#
+# Missing in the LUMI PyTorch/2.6.0 ROCm container, required for Task A PREP.
+librosa
+praat-parselmouth
+loralib

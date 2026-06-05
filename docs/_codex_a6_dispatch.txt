@@ -1,0 +1,60 @@
+You are an autonomous executor on LUMI for the spkreasoner project.
+Working dir: /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner (git repo, trusted).
+
+PREREQUISITE: R8 is GREEN (the FINAL corrected-pitch/F0 SV-full + AS-Norm 5-scorer ladder;
+outputs/verbalizability_vox1o_pitchfix/). A.6 reuses R8's full-utterance trial embeddings + VoxCeleb2 cohort +
+AS-Norm scoring code (src/spkreasoner/vox1o_k10_full_ladder.py) and the R8-corrected baseline:
+T2 = VQ25 + robust CREPE/RMVPE F0, T1 with multitool (3-system) pitch. BASELINE TO BEAT (R8 final):
+S_T12 = 19.08% EER, S_T1 = 22.33% (Cllr ~1.0), S_resid = 4.586% EER, S_full = 1.165%. If R8 artifacts are
+absent, STOP and report. (Do NOT use the older broken-pitch A.5b numbers.)
+
+TASK (A.6): Add two FORENSIC long-term acoustic features — LTF (long-term formant distribution) and
+LTAS (long-term average spectrum / spectral tilt) — and decide via THREE gates how they enter the ICASSP paper:
+  Path A (into T2): keep them in T2 if they improve S_T12 (or at least do not dilute beyond 0.3 pp) on
+                    Vox1-O under SV-full + AS-Norm.
+  Path B (residual explanation): regardless of SV, measure how much LTF/LTAS explain the residual (R^2 /
+                    discriminability of LTF/LTAS regressed onto the S_resid residual directions).
+  Path C: if neither, record as a negative ablation (alongside rhythm).
+This is pure parselmouth — NO ASR, NO GPU needed for extraction (R8 embeddings are reused, not re-extracted).
+
+ENVIRONMENT: PyTorch/2.7.1 + PYTHONPATH=.deps/asr:src (source env.sh; NOT .deps/reasoner, NOT 2.6.0).
+parselmouth is in .deps/asr. Audio: Vox1-O -> sv wav.scp/lmdb (wespeaker_vox1.lmdb); triplet -> voxprofile lmdb.
+LTF/LTAS are parselmouth-only (NO ASR, NO GPU) — CPU is enough. Reuse the A.5c sharded extraction infra
+(scripts/rhythm_extract_shard.py / src/spkreasoner/rhythm.py) but STRIP the ASR path.
+PARALLELIZE over 10 shards across the 10 currently-running interactive nodes (NUM_TASKS=10, shard = idx % 10),
+one shard per node via srun --overlap, then MERGE:
+  shard 0 -> jobid 19039807    shard 5 -> 19039576
+  shard 1 -> 19039805          shard 6 -> 19039577
+  shard 2 -> 19039806          shard 7 -> 19025129
+  shard 3 -> 19039574          shard 8 -> 19025130
+  shard 4 -> 19039575          shard 9 -> 19025131
+Per node:
+  srun --overlap --jobid=<JID> -n1 bash -lc 'cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && source env.sh >/dev/null 2>&1 && env PYTHONPATH="$PWD/.deps/asr:$PWD/src" singularity exec "$SIF" python3 scripts/ltf_ltas_extract_shard.py --task-id <i> --num-tasks 10'
+(each node may use internal multiprocessing for speed). After all 10 shards land, verify full coverage
+(no missing/dup over 7708) and merge before scoring.
+
+FEATURES (per utterance, voiced frames, alignment-free; write outputs/verbalizability_vox1o_ltf_ltas/cache/):
+- LTF: parselmouth to_formant_burg over voiced frames -> for F1..F4 collect {mean, std, median, p10, p90, IQR} (~24 dims).
+- LTAS: parselmouth to_ltas (or averaged FFT spectrum) -> spectral tilt/slope (dB/oct), alpha ratio (E>1kHz vs <1kHz),
+  Hammarberg index, spectral centroid, rolloff, band energies (0-1/1-2/2-4/4-8 kHz), spectral flatness (~12 dims).
+- Per-feature availability/quality flag (noisy/too-short -> low quality, do not drop). Standardize features.
+
+EXECUTION:
+1. Extract LTF+LTAS for the deduped utt set (Vox1-O 4708 + triplet 3000 = 7708), reusing A.5c's utt list /
+   audio resolution. Report availability.
+2. Build candidate phonetic sets and re-score the Vox1-O ladder under SV-full + AS-Norm (reuse R8 machinery
+   vox1o_k10_full_ladder.py + R8's full-utt embeddings/cohort/corrected pitch+F0):
+   - baseline T2 = R8's VQ25 + robust-F0 (corrected); baseline S_T12 = 19.08% EER (T1 uses multitool pitch)
+   - T2' = R8-T2 + LTF + LTAS
+   - also LTF-only and LTAS-only standalone EER/AUC (their raw discriminability)
+   Recompute S_T2 vs S_T2', S_T12 vs S_T12' (EER/minDCF/Cllr/AUC) with consistent AS-Norm.
+3. Residual explanation (Path B): regress LTF/LTAS (and each separately) onto R8's S_resid residual
+   directions; report R^2 / explained variance + how much each feature family explains. (This is the
+   "how much of the un-nameable residual can forensic features recover" metric.)
+4. GATE + REPORT (write outputs/verbalizability_vox1o_ltf_ltas/report.md and print):
+   - Path A verdict: do LTF/LTAS improve S_T12 (>=0.3 pp better) without diluting? If yes -> keep in ICASSP T2.
+   - Path B verdict: residual R^2 — meaningful (e.g., explains a non-trivial fraction)? -> residual-explanation result.
+   - Final recommendation: T2 := VQ25+F0 (+LTF+LTAS if Path A) ; and/or report the residual-explanation figure.
+
+CONSTRAINTS: NEW code under src/spkreasoner + scripts/; products under outputs/verbalizability_vox1o_ltf_ltas/.
+spktag/voxprofile and sv/CSL2026 are READ-ONLY. STOP and report on any failure.
