@@ -1,0 +1,112 @@
+You are an autonomous executor on LUMI for spkreasoner. Task: reproduce the verbalizability budget (Table 1) under a
+STRONGER SV backbone --- W2V-BERT-2.0 + MHFA, fine-tuned, Vox1-O cleaned cosine EER 0.207% (vs our WavLM-Base+MHFA
+~1.165%) --- as a ROBUSTNESS experiment. Workflow per Principal: (A) validate end-to-end on the running interactive
+allocation jobid 19069995 first; (B) then submit a GPU sbatch ARRAY job to extract embeddings in parallel; (C) run
+our verbalizability ladder and emit the two-backbone robustness table. Products under spkreasoner; voxprofile / sv /
+project_465002055 are READ-ONLY.
+
+WHY: the named scorers (T1/T2) are computed from raw-audio probes and are BACKBONE-INDEPENDENT; only Full-embedding
+and Residual depend on the backbone. With a 5.6x stronger backbone the named rows are unchanged (~18% EER, near
+chance) while Full drops to ~0.2%, so the named-vs-Full gap WIDENS and the un-nameable share INCREASES --- showing
+"identity is largely un-nameable" is not a weak-backbone artifact. We verify, not assume.
+
+================================================================================
+## THE W2V-BERT SV SYSTEM (trained; do NOT retrain) --- ALL ASSETS NOW COPIED LOCALLY (2026-06-07)
+- LOCAL copy root (self-contained; do NOT depend on project_465002055 which may go away):
+  /scratch/project_465002316/junyi/spkreasoner/third_party/w2vbert_sv/
+- Model: third_party/w2vbert_sv/mhfa_W2VB_ft_v5/models/avg_model.pt (2.2G) + .../mhfa_W2VB_ft_v5/config.yaml
+  frontend "w2vbert" (W2V-BERT-2.0 base at third_party/w2vbert_sv/convert_w2vbert/w2v-bert-2.0, config_baseline.json),
+  head SSL_BACKEND_MHFA_LayerNorm, resample 16000, frame_shift/length 20, NOT frozen.
+  Sanity target: Vox1-O cleaned cosine EER 0.207% / minDCF 0.019.
+- Pre-extracted kaldi embeddings (LOCAL; utt-id `idX/videoID/utt.wav`, matches our trials; .scp .ark paths ALREADY
+  REWRITTEN to the local dir and verified to resolve --- the prior stale /pfs/lustrep2/project_465002053 prefix is
+  fixed; .orig backups kept next to each .scp):
+  third_party/w2vbert_sv/mhfa_W2VB_ft_v5/embeddings/vox1/xvector.scp     (153,516 utts; covers all Vox1-O trial utts)
+  third_party/w2vbert_sv/mhfa_W2VB_ft_v5/embeddings/vox2_dev/xvector.scp (VoxCeleb2 dev; cohort + fit-set source)
+  Read emb dim from the ark; do not assume.
+- ⭐ DIRECTIVE (Principal): do the feature extraction by FAITHFULLY MIRRORING the recipe's source structure,
+  SHARDED on GPU (Phase B). The pre-extracted LOCAL embeddings (already resolve) serve as a CROSS-CHECK/fallback and
+  for the Phase A coverage check, not as the primary product.
+- Recipe extraction source to mirror (all READABLE at /scratch/project_465002055/junyi/sv/wespeaker_dev/wespeaker_hubert/):
+  examples/voxceleb/v4_pruning/local/extract_vox_test.sh + extract_vox_train.sh  (the per-set wrappers: data_type,
+  nj, gpus, batch_size 1 for test / 4 for train) -> tools/extract_embedding.sh (the SHARDING driver: split
+  data_list into nj parts, one GPU per shard, then merge) -> wespeaker/bin/extract.py (per-shard: parse_config +
+  get_speaker_model(configs['model'])(**model_args) + load_checkpoint(model_path) + Dataset(data_type,data_list) +
+  kaldiio.WriteHelper('ark,scp:'+embed_ark+...) ). Frontend "w2vbert" code is local (third_party/w2vbert_sv/
+  wespeaker_frontend/wav2vecbert) OR use the package's; model class = SSL_BACKEND_MHFA_LayerNorm (in the wespeaker
+  package). EXTRACTION ENV = wespeaker PyTorch/2.2.0 container (module load LUMI
+  PyTorch/2.2.0-rocm-6.2.0-python-3.10-singularity-20241007), NOT our 2.7.1.
+- config: use the LOCAL third_party/w2vbert_sv/mhfa_W2VB_ft_v5/config.yaml with model_path -> local avg_model.pt;
+  the config's frontend `path_or_url: ./convert_w2vbert/w2v-bert-2.0` is RELATIVE -> set it to the absolute local
+  third_party/w2vbert_sv/convert_w2vbert/w2v-bert-2.0 (or run from that dir) so the W2V-BERT-2.0 base resolves.
+
+## REUSE (read-only, our substrate --- SAME protocol/trials/named-scorers)
+- Trial list: /scratch/project_465002316/junyi/sv/CSL2026/wespeaker_hubert/examples/voxceleb/v5_prune_and_pack/data/vox1/trials/vox1_O_cleaned.kaldi (37,611).
+- Ladder code + WavLM-Base final numbers + the DISJOINT named-subspace FIT-SET id list + K10/top300 AS-Norm + calibration:
+  spkreasoner src/spkreasoner/vox1o_k10_full_ladder.py + ltf_ltas.py; caches in outputs/verbalizability_vox1o_pitchfix/
+  + verbalizability_vox1o_asnorm_k10_sv/ + verbalizability_vox1o_ltf_ltas/ (metrics_full_ladder.json = WavLM-Base column).
+- The named scorers T1/T2/T1+T2 are BACKBONE-INDEPENDENT --- REUSE verbatim, do NOT recompute.
+
+================================================================================
+## PHASE A --- validate the recipe-mirrored extract chain on jobid 19069995 (srun --overlap, 1 GPU)
+Goal: confirm the W2V-BERT extract chain (local config + avg_model.pt + frontend + W2V-BERT-2.0 base) reproduces the
+recipe on a few utts BEFORE launching the array.
+1. Coverage cross-check (CPU): do the pre-extracted LOCAL vox1 + vox2_dev embeddings cover our Vox1-O trial utts +
+   K10 cohort + named-subspace fit-set ids? Report it (reference for the fresh extraction).
+2. Build a tiny data/_mini for ~20 Vox1-O trial utts. AUDIO SOURCE = the Vox1 LMDB
+   /scratch/project_465002316/junyi/spktag/dataset/lmdb/wespeaker_vox1.lmdb (the recipe's data/vox1 wav.scp is GONE;
+   feed extract.py via its lmdb data_type, as extract_vox_*.sh do with --data_lmdb).
+3. In the 2.2.0 wespeaker container on 19069995 (srun --overlap, 1 GPU): run wespeaker/bin/extract.py via
+   tools/extract_embedding.sh (nj=1) with the LOCAL config.yaml (model_path=local avg_model.pt, base path
+   absolutised) on data/_mini -> mini xvector.ark/scp. Verify emb dim + that fresh vectors MATCH the pre-extracted
+   local vox1 vectors for the same utts (cosine ~1.0) -> proves the chain reproduces the recipe.
+4. Mini full-cosine on a small trial subset should track 0.207%. If wildly off -> STOP and report (config/frontend/
+   base-path/dim bug).
+GATE A: fresh extract reproduces the pre-extracted + sanity holds -> launch Phase B.
+
+## PHASE B --- sharded GPU extraction, MIRRORING the recipe source (sbatch ARRAY)
+Mirror local/extract_vox_test.sh (test sets, batch_size 1) + extract_vox_train.sh (cohort/fit, batch_size 4) ->
+tools/extract_embedding.sh (split data_list into nj, one GPU per shard, merge) -> wespeaker/bin/extract.py.
+1. AUDIO SOURCES = the LMDBs (the recipe's data/vox1 + data/vox2_dev wav.scp are GONE; feed extract.py via its lmdb
+   data_type, mirroring extract_vox_*.sh --data_lmdb):
+   - Vox1:     /scratch/project_465002316/junyi/spktag/dataset/lmdb/wespeaker_vox1.lmdb
+   - Vox2_dev: /scratch/project_465002055/junyi/data/lmdb/wespeaker_vox2_dev.lmdb  (READABLE)
+   Build per-set data lists from these utt-id sources:
+   (a) vox1_O_test = unique utts in the trial list vox1_O_cleaned.kaldi (~4708) -> vox1 lmdb;
+   (b) vox2_cohort = our K10 AS-Norm cohort ids (outputs/verbalizability_vox1o_asnorm_k10_sv/cache/) -> vox2_dev lmdb;
+   (c) vox2_fit    = the named-subspace fit-set ids
+       (outputs/verbalizability_vox1o_asnorm_k10_sv/cache/named_direction_fit_svfull.npz) -> vox2_dev lmdb.
+   ⚠ confirm the chosen vox2_dev lmdb matches the cohort/fit ids (there are also vb2_vox2_dev / vbclean_vox2dev
+     variants); pick the one whose keys cover our ids.
+2. slurm/extract_w2vbert.sbatch: `#SBATCH --array=0-(NJ-1)`, partition standard-g, 1 GPU/task, the 2.2.0 wespeaker
+   container, job-local aiter/triton/MIOpen caches (LUMI JIT lock hygiene; mirror voxprofile sbatch style). Each
+   array task = one shard: take the idx-th of NJ splits of each set's data_list, run extract.py with the LOCAL
+   config + avg_model.pt -> writes xvector_<task>.ark/scp under outputs/verbalizability_w2vbert/emb/<set>/.
+   (test set batch_size MUST be 1; FULL-UTTERANCE; gpu_id = local rank.)
+3. sbatch submit; merge per-set shards -> outputs/verbalizability_w2vbert/emb/<set>/xvector.scp; verify全覆盖无缺.
+SANITY: full-embedding cosine on the freshly-extracted Vox1-O must reproduce ~0.207% EER (alignment vs the recipe).
+If off -> STOP and report. (Cross-check against the pre-extracted local embeddings.)
+
+## PHASE C --- verbalizability ladder on W2V-BERT (CPU, our env + kaldiio)
+- Build the 5-scorer ladder IDENTICAL to WavLM-Base: T1 / T2 / T1+T2 (REUSED, unchanged) / Full (cosine + our K10
+  top300 AS-Norm) / Residual (RE-FIT the named->embedding regression on W2V-BERT embeddings, on the SAME disjoint
+  fit-set ids, residual = orthogonal component, cohort-normalised). Report EER, minDCF(0.01), Cllr, AUC for each.
+- SANITY: W2V-BERT Full EER must reproduce ~0.207% (cosine) / ~equal-or-lower with AS-Norm.
+- Compute, per backbone, the named<->Full gap + the three verbalizability ratios (1-Cllr / EER-reduction / AUC-excess).
+
+OUTPUT (outputs/verbalizability_w2vbert/): metrics_full_ladder_w2vbert.json + robustness_table.md (two-backbone
+Table 1: WavLM-Base vs W2V-BERT, named rows shared + Full/Residual per backbone + gap + ratios + the 0.207% sanity).
+Headline to state: named unchanged (~18%, near chance), Full ~0.2%, un-nameable share UP -> not a weak-backbone artifact.
+
+OPTIONAL (cheap, 1 line for the paper): re-fit the 3-tier calibrated fusion weights on the W2V-BERT residual; check the
+weight still concentrates on T3 (~0.9+) = "verbalizability is written into the weights" is backbone-agnostic.
+
+SCOPE GUARD (locked): ROBUSTNESS COLUMN only. WavLM-Base+MHFA stays the PRIMARY system (contribution != accuracy;
+keeps SLT/card-pipeline lineage). Do NOT make W2V-BERT the main backbone; do NOT re-run apparatus/dissociation/
+encoder-probe on it. STOP and report on any GATE/sanity failure; do not paper over a mismatch.
+
+(TREND extension, optional: the same v4_pruning recipe has WavLM-Large frozen (Vox1-O 1.181%), WavLM-BasePlus frozen
+(1.707%), W2VB frozen (~0.51%) exps; if their embeddings/ dirs are populated, add them as extra points to turn the
+2-point robustness into a "un-nameability vs backbone strength" trend figure. Check before committing GPU.)
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_w2vbert_verbalizability_dispatch.txt

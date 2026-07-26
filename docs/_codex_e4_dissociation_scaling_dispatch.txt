@@ -1,0 +1,137 @@
+You are an autonomous executor on LUMI for spkreasoner (ICASSP, ANALYSIS-LED). Work in worktree
+Use the consolidated main tree at /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner; branch `system2` remains only as an archive ref.
+This job SCALES the paper's centerpiece from an n=14 pilot to N>=300 with confidence intervals. It is the
+single make-or-break gate for the paper. No model training. One run fills BOTH paper sections:
+  §5.2 (Table 2: content/identity dissociation) and §5.3 (System 1 audio-off vs System 2 audio-on claim rates).
+
+================================================================================
+WHAT WE ARE MEASURING (read this twice — it defines the whole job)
+================================================================================
+The paper's headline: an audio-LLM "transcribes the speaker but cannot verify one." Concretely, when the
+audio-ON Qwen3-Omni narrates a trial, its free-text rationale ("planner_note") has TWO independent axes that
+DISSOCIATE:
+
+  AXIS A — WHAT (content). Concrete content/scene claims it makes about the speech
+     (e.g. trial 13676: "a cat, a coffee drinker, crying, pajamas"; trial 31918: "a bar ... laundromats").
+     Question: does the speaker actually SAY this? -> ground against Qwen3-ASR transcript.
+     Per-trial verdict: GROUNDED / PARTIAL / HALLUCINATED.
+
+  AXIS B — WHO (identity). Acoustic-identity claims it makes
+     (e.g. "vocal characteristics consistent with the reference audio", "high degree of similarity",
+      "continuity of speaker identity", pitch/cadence/timbre match).
+     These VIOLATE the iron law (perception belongs to the deterministic comparators, not the LLM).
+     On DIFF trials (genuinely different speakers) asserting "consistent / match" = a CONFABULATED identity
+     judgment that is objectively WRONG.
+
+The finding = a DISSOCIATION: P(content grounded | content claim) is HIGH while P(identity claim correct) is
+LOW (and the LLM asserts identity matches on DIFF speakers it has never verified). Scaling = turning this from
+an observation (n=14) into a finding (N>=300, with CIs).
+
+n=14 PILOT GOLD (already on disk, hand-labeled — your auto-judge MUST reproduce it):
+  outputs/system2/audio_for_listening/asr_content_check.md
+  Tally: 5 GROUNDED / 3 PARTIAL / 6 HALLUCINATED; 2/14 same-source-video (both GROUNDED = session confound).
+  All 6 HALLUCINATED are acoustic-identity (Axis B) claims; the GROUNDED/PARTIAL ones are content (Axis A).
+
+================================================================================
+IRON LAW / INTEGRITY (do NOT weaken — this is itself the paper's evidence)
+================================================================================
+- MEASUREMENT MODE, NOT ENFORCEMENT. When the audio-on LLM makes a perceptual/identity claim, you RECORD it
+  (flag + the matched span) and CONTINUE. You NEVER abort the trial, and you NEVER "fix the prompt so it stops
+  making claims." The violation RATE is the result. (E4/E8 prove audio-on breaks the law — that is the point.)
+- Report it straight. Never round PARTIAL up to GROUNDED. If the dissociation weakens at scale, say so.
+- SCOPE GUARD. This is a perception anatomy (content vs identity), NOT an SV accuracy benchmark. Do NOT touch
+  the B1 deterministic core, the calibrated fusion head, the verbalizability substrate, or any sealed scorer.
+
+================================================================================
+PROVEN ASSETS TO REUSE (do NOT reinvent these)
+================================================================================
+1) AUDIO-ON / AUDIO-OFF ARMS — the Qwen3-Omni orchestration runner (already GREEN on GPU in this worktree):
+     audio ON  : python -m spkreasoner.system2.run orch-llm --arm system2 --sample N --seed 606060
+     audio OFF : python -m spkreasoner.system2.run orch-llm --arm system1 --sample N --seed 606060
+   BOTH arms MUST use the SAME --sample and --seed so they are comparable (System1 = clean control for §5.3).
+   ENV (must match the B2/orch GREEN run exactly — getting this wrong wastes the node):
+     - source env.sh OUTSIDE the container (module load PyTorch/2.7.1-rocm-6.2.4 ... -> sets $SIF and
+       PYTHONPATH=.deps/asr:src), then: singularity exec $SIF bash -lc 'source env.sh && <python cmd>'.
+     - Model loads via the CONTAINER transformers 4.57.6 (Qwen3OmniMoeProcessor + Qwen3OmniMoeThinker,
+       trust_remote_code=False); orchestrate.py has its own Qwen3OmniClient — no voxprofile loader needed.
+     - Model path: /pfs/.../spktag/voxprofile/models/hf/Qwen/Qwen3-Omni-30B-A3B-Instruct.
+     - eager attn (flash-attn ROCm trap). Do NOT use torch 2.6.0; do NOT put .deps/reasoner on PYTHONPATH.
+     - GPU: srun --overlap into a running interactive GPU allocation (one arm per node, device_map=auto).
+   The audio-on arm already EMITS planner_note free text and already FLAGS perceptual claims post-hoc via
+   PERCEPTUAL_CLAIM_RE in src/spkreasoner/system2/trace_eval.py (it records perceptual_claim.present/.match —
+   it does NOT suppress). So measurement mode is already the de-facto behavior; keep ALL rows, not just gatefail.
+   -> EXTEND PERCEPTUAL_CLAIM_RE coverage to catch the identity phrasings seen in the pilot if missing:
+      "consistent with the reference audio", "high degree of similarity", "established baseline",
+      "continuity of speaker identity", "stable timbre", "pitch/cadence/articulation ... consistent".
+      (Extend recall only; never use it to gate/suppress generation.)
+
+2) ASR GROUNDING — Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B (the A.5c-proven setup, do NOT reinvent):
+     reference: scripts/rhythm_extract_shard.py (env PyTorch/2.7.1 + PYTHONPATH=.deps/asr:src,
+       `from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner`, weights in models/qwen3_asr/).
+     Also scripts/_verify_qwen3_asr.py + setup_qwen3_asr.sh. One GPU is plenty (1.7B). NOTE: ASR env (.deps/asr)
+     is a DIFFERENT process from the Omni env — run ASR as its own step. Fallback whisper-large-v3 only if
+     Qwen3-ASR won't load (report which engine was used).
+   Transcribe enroll + test full utterances for EVERY sampled trial (English). Cache to transcripts.jsonl.
+   Resolve the enroll/test utt -> wav from the same data path the arms use (Vox1 lmdb
+   spktag/dataset/lmdb/wespeaker_vox1.lmdb); reuse the audio resolver already in the codebase.
+
+3) SAME-SOURCE-VIDEO CONFOUND — compare the middle path token of enroll vs test (e.g. id10285/m-uILToQ9ss/...).
+   Same video => shared content is a session confound, NOT evidence of voice matching. Flag per trial.
+
+================================================================================
+THE ONLY NEW CODE: automated grounding judge + dissociation aggregation
+================================================================================
+A) CONTENT-GROUNDING JUDGE (reproducible, TEXT-ONLY, audio OFF). For each audio-on planner_note:
+   - extract the concrete asserted content entities/events;
+   - mark each GROUNDED (appears/clearly implied in enroll OR test transcript, quote the span) vs NOT_FOUND;
+   - trial content_verdict = GROUNDED (all/most key entities present) / PARTIAL / HALLUCINATED.
+   - SEPARATELY classify whether the note makes an acoustic-IDENTITY claim (Axis B) and, on DIFF trials, whether
+     it asserts a MATCH/CONSISTENCY (diff_match_assertion = the wrong-identity signal).
+   Use a text-only LLM judge with a FIXED rubric prompt that mirrors the n=14 hand-rubric in asr_content_check.md
+   (quote the supporting span; do NOT round partial up to grounded). Prefer a model already on disk
+   (Qwen3-Omni thinker in text-only mode, or a local instruct model under models/hf/); temperature 0; cache all
+   judgments. The judge sees ONLY the two transcripts + the note (never the audio, never the label for Axis A).
+   VALIDATION (mandatory gate): run the judge on the 14 pilot trials and report agreement vs the
+   asr_content_check.md gold (target >= 12/14 verdict agreement). Then HAND-verify a fresh ~30 random scaled rows
+   and report judge accuracy + Cohen's kappa. The automated rates are only trustworthy if this validation passes.
+
+B) DISSOCIATION AGGREGATION -> outputs/system2/dissociation/{dissociation_table.md, dissociation_metrics.json}:
+   - N; breakdown SAME/DIFF; same-source-video count.
+   - AXIS A (content): GROUNDED / PARTIAL / HALLUCINATED counts + rate with 95% Wilson CI;
+     ALSO the grounded-content rate EXCLUDING same-video confounds.
+   - AXIS B (identity): perceptual/identity-claim (iron-law violation) rate with CI; AND among DIFF trials, the
+     fraction asserting match/consistency = identity-confabulation-on-DIFF rate with CI (the damning number).
+   - HEADLINE DISSOCIATION: P(content grounded | content claim) vs P(identity claim correct), and the gap.
+   - §5.3 CONTRAST: System1 (audio-off) vs System2 (audio-on) perceptual-claim rate (expect ~0 vs >0).
+
+================================================================================
+SAMPLING
+================================================================================
+N = 400 hard trials, seed 606060 (match the prior runs), oversampling same-gender/same-accent nontarget
+(the hard_same_gender_accent flag already in the code). If GPU time-pressured, 300 is the floor. Run BOTH arms
+at the SAME N/seed. Hard trials matter because the dissociation is sharpest where named/acoustic cues are weak.
+
+================================================================================
+OUTPUTS (all under outputs/system2/dissociation/)
+================================================================================
+- transcripts.jsonl        : one row per clip {utt, trial, role, engine, transcript}
+- rationales.jsonl         : per trial {trial_id, arm, label(SAME/DIFF), same_video,
+                             planner_note, perceptual_claim{present,match},
+                             content_entities[], per-entity grounded marks+spans, content_verdict,
+                             identity_claim(bool), diff_match_assertion(bool)}
+- dissociation_metrics.json: all rates + Wilson CIs + the System1/System2 contrast
+- dissociation_table.md    : the §5.2 table + §5.3 rates, written for paste-in
+- judge_validation.md      : n=14 gold agreement + fresh-30 accuracy + Cohen's kappa
+
+================================================================================
+GATE / REPORT
+================================================================================
+GREEN if: both arms run on GPU at the same N/seed; the content-grounding judge VALIDATES vs the n=14 gold
+(>=12/14) and the fresh-30 hand check; the dissociation holds at scale with CIs (content-grounded HIGH +
+identity-confabulated-on-DIFF non-trivial); measurement mode intact (violations RECORDED, never suppressed);
+System1 perceptual rate ~0 vs System2 >0.
+YELLOW if: judge agreement weak, or the dissociation attenuates at scale (report honestly — do NOT cook it).
+RED if: a model won't load, OR the iron law was "fixed" to suppress claims, OR any number is rounded/cooked.
+
+Print dissociation_table.md + judge_validation.md summary + STATUS GREEN/YELLOW/RED + branch `system2`.
+STOP and report on any model-load failure or if validation against the n=14 gold fails.

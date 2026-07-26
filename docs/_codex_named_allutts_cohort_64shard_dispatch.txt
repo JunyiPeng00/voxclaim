@@ -1,0 +1,61 @@
+You are an autonomous executor on LUMI for spkreasoner. Build an ALL-UTTERANCES named (T1/T2) AS-Norm cohort by
+re-extracting the named probe features on ALL VoxCeleb2-dev utterances of the cohort speakers, sharded 64-way on GPU,
+then rebuild the named cohort and re-score T1/T2/T1+T2 so they match the all-utts cohort already used by the
+embedding scorers. Scope = the NAMED cohort only. Products under spkreasoner; voxprofile / sv / project_465002055
+READ-ONLY.
+
+WHY: in the W2V-BERT all-utts re-run (outputs/verbalizability_w2vbert/allutts/), the EMBEDDING scorers (Full/Residual)
+use the all-utts cohort (spk_xvector, ~182 utts/speaker), but the NAMED scorers (T1/T2/T12) still used the OLD K=10
+named-feature cohort because the all-utterance trait/VQ/F0/LTF cohort features were not cached. Principal wants full
+consistency: rebuild the named cohort over ALL utts too. (Expected effect is small — named scorers are near-chance
+and cohort-robust — but we make the cohort uniform.)
+
+================================================================================
+## COHORT SPEAKERS + UTTS
+- Cohort speaker set = the speaker_ids in outputs/verbalizability_w2vbert/allutts/cache/voxceleb2_allutts_w2vbert_cohort.npz
+  (5,994 VoxCeleb2-dev speakers — the SAME speakers as the embedding all-utts cohort, so the two cohorts align).
+- For each cohort speaker, enumerate ALL their VoxCeleb2-dev utts (~1,092,009 total). Audio source = the Vox2-dev
+  LMDB /scratch/project_465002055/junyi/data/lmdb/wespeaker_vox2_dev.lmdb (READABLE; the same one E9 used). Build an
+  utt list (utt_id -> speaker) covering all cohort utts.
+
+## NAMED FEATURES TO EXTRACT (exactly the same the trial side / the K=10 cohort uses)
+Reuse the SAME extraction pipeline that produced outputs/verbalizability_vox1o_asnorm_k10_sv/cache/voxceleb2_k10_raw
+(find it: the named-feature prep behind that cache — prep_task_a.py / vox1o_verbalizability.py + the R8 pitch/F0 fix
++ A.6 LTF + the VoxProfile VQ/gender/accent probes). Per utt extract:
+- T1: gender/age, accent, and **CANONICAL multitool pitch band** (R8: Praat+CREPE+RMVPE consensus,
+  median_of_valid_tool_medians, floor75/ceil500). DO NOT use the degraded single-tool probe_pitch.
+- T2: VQ25 (WavLM-large voice-quality), robust **CREPE-lite F0 contour (floor75)**, and LTF (parselmouth long-term
+  formants). (NO rhythm — it was RED/dropped. LTAS optional/marginal, match whatever the K=10 cache used.)
+Write per-utt named features in the SAME schema as voxceleb2_k10_raw (so the cohort builder + ladder consume them
+unchanged).
+
+## 64-SHARD GPU EXTRACTION
+- Mirror slurm/rhythm_extract_64shard.sbatch: `#SBATCH --array=0-63`, NUM_TASKS=64, 1 GPU/task (small-g or
+  standard-g), job-local aiter/triton/MIOpen caches (LUMI JIT lock hygiene), singularity exec --home. Shard =
+  idx % 64 over the cohort utt list (~17k utts/shard).
+- env: PyTorch 2.7.1 + PYTHONPATH=.deps/asr:src (qwen_asr/parselmouth) + the VoxProfile probe deps the K=10 pipeline
+  used (pitch multitool weights CREPE/RMVPE in place; WavLM-large VQ model). eager attn; flash-attn ROCm is a trap.
+  ⚠ explicitly use 2.7.1, NOT the ~/.codex/AGENTS.md default 2.6.0.
+- Each shard writes outputs/verbalizability_w2vbert/allutts/named_cohort_allutts/cache/shard{TASK_ID}/. Submit with
+  sbatch; verify 64/64 shards complete + total utt coverage (no missing/dup).
+
+## REBUILD COHORT + RE-SCORE
+- Merge shards -> per-utt named features for all cohort utts.
+- Build the ALL-UTTS named cohort: per speaker, T1 = majority trait over ALL utts; T2 = mean feature vector over ALL
+  utts (same aggregation the K=10 builder used, just over all utts).
+- Re-score T1 / T2 / T1+T2 with AS-Norm top-300 against this all-utts named cohort (reuse vox1o_k10_full_ladder.py
+  scoring path; trial-side named features are UNCHANGED — reuse cached). Report EER / minDCF(0.01) / Cllr / AUC.
+- Refresh outputs/verbalizability_w2vbert/allutts/ named rows (and a note that the named cohort is now all-utts; record
+  mean utts/speaker). Re-derive the named<->Full gap + the 3 verbalizability ratios with the updated named numbers.
+
+## SANITY / GATE
+- SANITY: the all-utts named EERs must stay CLOSE to the K=10 named (T1 ~22%, T2 ~25%, T12 ~19%; within ~±1pp).
+  Named scorers are cohort-robust; a large swing means a pipeline/feature-schema mismatch -> STOP and report.
+- GREEN if 64/64 shards complete + full coverage + named EERs ~= K=10 (slightly shifted) + canonical pitch used
+  (verify pitch-band distribution sane: high+very_high ~24%, NOT the degraded 74%).
+
+SCOPE GUARD: NAMED cohort only. Do NOT touch the embedding scorers (Full/Residual already all-utts), the trial-side
+named features (cached, reuse), WavLM, or E3/E4/E5. Keep R8 canonical pitch/F0 (do not regress to probe_pitch). STOP
+and report on any shard failure / sanity miss.
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_named_allutts_cohort_64shard_dispatch.txt

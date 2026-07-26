@@ -1,0 +1,84 @@
+CODEX DISPATCH — K=10 fusion re-fit + bootstrap CIs + T1 weight sensitivity (CPU-only)
+Repo: /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner
+Date: 2026-06-11. Owner: spkreasoner ICASSP paper. All three tasks are CPU-only; no GPU, no torch.
+
+CONTEXT
+The paper is unified on the K=10 AS-Norm cohort. Three gaps remain, all closable from cached artifacts:
+(A) Sec 5.3 reports fitted fusion numbers only for WavLM (K=10). The W2V-BERT fusion/System0 numbers we have
+    (fusion 0.287 / T3-only 0.218 / coef [0.299,0.294,0.946]) were fit under the ALL-UTTS embedding cohort.
+    Re-fit E3+E7 for W2V-BERT under the K=10 embedding cohort.
+(B) Table 1 EERs carry no confidence intervals. Add bootstrap 95% CIs.
+(C) compare_T1 uses fixed trait weights (1.2,1.0,1.2,0.8). Add an equal-weights (1,1,1,1) sensitivity number.
+
+INPUTS (all exist; verify before use, STOP RED if missing)
+- scripts/w2vbert_allutts_rerun.py            <- reuse its LogisticHead / fit_bundle / System0 machinery
+- outputs/verbalizability_w2vbert/cache/voxceleb2_k10_w2vbert_cohort.npz   <- K=10 W2V-BERT embedding cohort
+- outputs/verbalizability_w2vbert/cache/vox1o_trial_w2vbert_embeddings.npz <- 4,708 trial-utt embeddings (256-d)
+- outputs/verbalizability_w2vbert/cache/named_direction_fit_w2vbert.npz    <- named basis (for residual scorer)
+- outputs/verbalizability_w2vbert/trial_scores_full_ladder_w2vbert.jsonl   <- K=10 W2V full/resid per-trial scores
+- outputs/verbalizability_vox1o_pitchfix/trial_scores_full_ladder.jsonl    <- K=10 named + WavLM per-trial scores
+- outputs/verbalizability_vox1o_pitchfix/cache/t1.jsonl                    <- honest-pitch per-utt T1 labels
+- The VoxCeleb2 calibration-trial machinery used by w2vbert_allutts_rerun.py (same pair lists).
+
+TASK A — W2V-BERT K=10 fusion re-fit (E3 + E7)
+1. Reproduce the w2vbert_allutts_rerun.py calibration path, swapping ONLY the embedding AS-Norm cohort:
+   all-utts spk ark -> voxceleb2_k10_w2vbert_cohort.npz (speaker mean vectors). Named-side features unchanged (K=10).
+2. Fit per-tier logistic heads + all 7 fusion-mask heads on the VoxCeleb2 calibration trials under this cohort.
+3. Score all 37,611 Vox1-O trials. Report:
+   - fusion (T1+T2+T3) EER / Cllr_actual; coefficients + normalized |w|; SANITY: T3-only EER must equal
+     the K=10 S_full EER 0.229 (monotone calibration) — if not, STOP RED and diagnose.
+   - System0 table: T3-only, reveal-all, cascade tau in {0,0.5,1,2,4,8} (avg tiers revealed, EER, Cllr).
+4. Expected magnitudes (guidance, not targets): fusion ~0.29-0.31, weights T3-dominant. Do NOT tune toward these.
+
+TASK B — bootstrap 95% CIs for Table 1 (and the fusion EERs from Task A)
+1. For each scorer column (T1, T2, T1+T2, W2V full, W2V resid, WavLM full, WavLM resid, + Task-A fusion):
+   bootstrap the 37,611 trials (resample trials with replacement, 1000 replicates, fixed seed 606060),
+   recompute EER per replicate, report percentile 2.5/97.5 CI.
+2. Output a markdown table: scorer | EER | CI_low | CI_high. Note: same resample indices across scorers
+   (paired bootstrap) so deltas are also interpretable.
+
+TASK C — T1 equal-weights sensitivity
+1. Recompute the T1 pair score with weights (1,1,1,1) (same t1_score logic otherwise; see
+   src/spkreasoner/vox1o_verbalizability.py t1_score) from cache/t1.jsonl labels.
+2. Re-apply the SAME AS-Norm side-stat machinery used for S_T1 (K=10 named cohort; reuse
+   vox1o_k10_full_ladder t1_side_scores path) and report EER (raw + asnorm) vs the 22.33 baseline.
+3. One-line verdict: |delta| < 1.5pp expected -> conclusion insensitive; report whatever comes out.
+
+OUTPUT
+- New dir outputs/verbalizability_w2vbert/k10_fusion_refit/ ; do NOT overwrite any existing outputs.
+- report_k10_refit.md with: STATUS GREEN/RED, Task A tables, Task B CI table, Task C numbers,
+  full-precision JSON sidecar (metrics_k10_refit.json).
+- Paper hooks (do not edit the tex): the numbers that would replace Sec 5.3's WavLM-only fitted numbers,
+  and the CI phrase for Sec 4 ("bootstrap 95% CIs within +-X.XX points for all EERs" or per-row).
+
+CONSTRAINTS
+- CPU only; run on a login/compute node without GPU. Python from the 2.7.1 SIF container if sklearn is needed
+  (singularity exec <SIF> python3 ...; SIF path in outputs/verbalizability_vox1o_pitchfix/report.md).
+- Never install/upgrade torch. Missing packages -> .deps overlay with --no-deps + PYTHONPATH.
+- Determinism: seed 606060 everywhere; write configs/seeds into the report.
+- STOP RED conditions: any missing input; Task-A sanity failure; bootstrap CI implausibly tight (<0.01pp) or wide (>5pp).
+
+=========================== ADDENDUM v2 (2026-07-02, after RED: missing cohort t1.jsonl) ===========================
+The missing file outputs/verbalizability_vox1o_asnorm_k10_sv/cache/voxceleb2_k10_raw/t1.jsonl is NOT required.
+Re-plan as follows and proceed:
+
+TASK A (revised): the NAMED tiers are cohort-invariant (their AS-Norm uses the K=10 NAMED cohort in both runs).
+  Therefore REUSE the named-tier calibration artifacts from the all-utts run: locate the saved calibration bundle
+  (schema "spkreasoner.system2.calibration.w2vbert_allutts.v1", written by scripts/w2vbert_allutts_rerun.py; search
+  outputs/verbalizability_w2vbert/allutts/ and its cache/) and take (i) tier heads for T1 and T2, and (ii) the
+  per-pair calibration LLRs or pair scores for T1/T2 on the VoxCeleb2 calibration pairs.
+  Recompute ONLY the T3 side: embedding AS-Norm cosine on the VoxCeleb2 calibration pairs and on the 37,611 trials
+  under the K=10 embedding cohort (cache/voxceleb2_k10_w2vbert_cohort.npz), refit the T3 tier head and all fusion
+  masks on (LLR_T1, LLR_T2, LLR_T3). Everything else in Task A unchanged (sanity: T3-only EER == 0.229).
+  If the bundle cannot be found, STOP RED naming what you searched.
+
+TASK B: unchanged (needs only the cached per-trial score files; no cohort t1 involved).
+
+TASK C (revised): equal-weights sensitivity under the RAW protocol (no AS-Norm): compute S_T1_raw with weights
+  (1.2,1.0,1.2,0.8) and with (1,1,1,1) from the trial-side t1 labels
+  (outputs/verbalizability_vox1o_pitchfix/cache/t1.jsonl) over the 37,611 trials; report both EERs and the delta.
+  Clearly label the protocol as raw (the AS-Norm variant is blocked on a never-retained cohort t1.jsonl; note this).
+  OPTIONAL (only if <30 min extra): rebuild cohort t1.jsonl for the K=10 cohort utts from the voxprofile
+  manifests/probe_index.jsonl per-utterance probe outputs (same recipe as src/spkreasoner/vox1o_verbalizability.py
+  extract_t1) and then also report the AS-Norm variant. Do not let this block Tasks A/B.
+====================================================================================================================

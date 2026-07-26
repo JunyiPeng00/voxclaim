@@ -1,0 +1,122 @@
+You are an autonomous executor on LUMI for spkreasoner (ICASSP, ANALYSIS-LED). Task = a CONSOLIDATED
+all-utts-cohort RE-RUN that replaces the project's K=10 AS-Norm cohort with an "all utterances per speaker"
+cohort, for BOTH SV backbones, and regenerates every backbone-dependent number in one pass:
+  E1 (5-scorer verbalizability budget) + E2 (residual R^2) + E3 (B1 3-tier calibrated-LR reasoner: fusion +
+  verify_trace) + E7 (System 0 cost-accuracy curve).
+Products land under the consolidated main tree /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner. voxprofile / sv / project_465002055 are READ-ONLY.
+
+WHY (Principal direction 2026-06-07b): W2V-BERT-2.0+MHFA is now the PRIMARY backbone (WavLM-Base+MHFA = secondary
+robustness column), and the AS-Norm imposter cohort moves from K=10 sampled utts/speaker to ALL utts/speaker
+(aligns with the SLT full-cohort config and the ~1.07% Full anchor). Until this lands, ALL EER numbers on disk
+(0.229 / 1.965 / 1.165 / 4.435 / 18.75 ...) are OLD K=10 values and are placeholders in the paper.
+The dissociation centerpiece (E4) + encoder-probe (E5) + B2 faithfulness (E6) + LLM-arm claims (E8) are
+backbone-INDEPENDENT -> DO NOT touch them here.
+
+================================================================================
+## !!! OPEN DECISIONS -- the Principal CONFIRMS these before you RUN anything. Until confirmed, BUILD + dry-run
+##     only (no full ladder, no GPU extraction). Print your understanding of each and STOP for confirmation.
+================================================================================
+D1. all-utts SCOPE. Default (recommended): the all-utts cohort applies to the EMBEDDING cohort only
+    (Full + Residual AS-Norm, the fusion that consumes them, System 0). The named T1/T2 cohort stays K=10-sampled
+    (categorical traits + 25-dim VQ + F0 are speaker-stable, T1/T2 are near-chance, and all-utts raw-probe
+    extraction over vox2_dev is prohibitively expensive). -> Confirm, or extend all-utts to T1/T2 too.
+D2. WavLM all-utts REBUILD. The WavLM K=10 cache holds only the 10 sampled utts/speaker
+    (voxceleb2_k10_svfull_utt_embeddings.dat), so an all-utts WavLM cohort REQUIRES re-extracting WavLM-Base+MHFA
+    embeddings for ALL utts of the cohort speakers (GPU). Default (recommended): DO the WavLM rebuild so both
+    columns are all-utts and directly comparable. Alternative: keep WavLM at K=10 (clearly labeled) and only
+    move W2V-BERT (primary) to all-utts. -> Confirm which.
+D3. COHORT SPEAKER SET / "all utts" definition. Default (recommended): SAME cohort speaker set as the sealed K=10
+    run (speaker_ids in voxceleb2_k10_svfull_cohort.npz), but each speaker's cohort vector = mean over ALL its
+    vox2_dev utts (not 10). Alternative: align byte-for-byte to voxprofile config.sv_trials
+    (max_sv_cohort_speakers / top_n) to reproduce 1.07% exactly. -> Confirm "same speakers, all utts" vs
+    "SLT full-cohort config".
+
+================================================================================
+## WHAT ACTUALLY CHANGES (everything else is reused VERBATIM from the sealed K=10 pipeline)
+================================================================================
+The ONLY thing that changes is the AS-Norm cohort fed to the embedding scorers. In
+src/spkreasoner/vox1o_k10_full_ladder.py:run(), the cohort is loaded at:
+    cohort_payload = np.load(out_cache / "voxceleb2_k10_svfull_cohort.npz")  # keys: speaker_ids,
+        speaker_embeddings (per-speaker mean over K=10 utts), mean_vec, k
+    -> used by:  s_full = centered_cosine_asnorm(..., trial_emb, cohort_emb, cohort_mean_vec, TOP_N)
+                 cohort_resid = residualize(cohort_emb, named_fit); s_resid = centered_cosine_asnorm(...)
+You will produce an ALL-UTTS cohort payload (speaker_ids, speaker_embeddings = per-speaker mean over ALL utts,
+mean_vec recomputed) and run the SAME ladder against it. The named-subspace fit (named_direction_fit_svfull.npz,
+fit on the DISJOINT fit-set ids) stays UNCHANGED -- only the residual cohort normalisation uses the new cohort.
+TOP_N (=300) stays. The named scorers T1/T2/T1+T2 are backbone- and cohort-independent at the embedding level;
+reuse their sealed outputs unless D1 extends all-utts to them.
+
+### Backbone PRIMARY = W2V-BERT-2.0+MHFA (all-utts cohort ALREADY on disk)
+- All-utts per-speaker means EXIST = third_party/w2vbert_sv/mhfa_W2VB_ft_v5/embeddings/vox2_dev/spk_xvector.ark
+  (recipe-computed over ALL vox2_dev utts; read via kaldiio; read dim from the ark, do not assume).
+- Trial (Vox1-O) W2V-BERT utt embeddings = third_party/w2vbert_sv/.../embeddings/vox1/xvector.scp (153,516 utts).
+- Build the all-utts cohort npz: take speaker_ids (per D3), pull each speaker's vector from spk_xvector.ark
+  (already the all-utts mean), L2 / centering exactly as the K=10 cohort builder did; recompute mean_vec.
+- SANITY: W2V-BERT Full all-utts EER must reproduce ~0.207% (cosine) or equal/lower with AS-Norm. If wildly off
+  -> STOP (cohort coverage / dim / centering bug).
+
+### Backbone SECONDARY = WavLM-Base+MHFA (all-utts cohort = REBUILD per D2)
+- If D2 = rebuild: re-extract WavLM-Base+MHFA embeddings for ALL utts of the cohort speakers (mirror the sealed
+  WavLM extraction that produced voxceleb2_k10_svfull_utt_embeddings.dat -- SAME model/frontend/protocol, just the
+  full per-speaker utt set), per-speaker mean -> all-utts cohort npz. Vox1-O trial WavLM embeddings already cached
+  (vox1o_trial_svfull_embeddings.npz). SANITY: WavLM Full all-utts EER should land in the ~1.07-1.165% region
+  (all-utts cohort is the path to the 1.07% anchor); report the exact value, do not force it.
+- If D2 = keep K=10: skip WavLM extraction; carry the sealed WavLM K=10 column forward CLEARLY LABELED "K=10".
+
+================================================================================
+## THE FOUR EXPERIMENTS TO REGENERATE (one consolidated pass)
+================================================================================
+E1 -- 5-scorer ladder (S_T1 / S_T2 / S_T1+T2 / S_full / S_resid), all-utts cohort, per backbone. Report
+   EER / minDCF(0.01) / Cllr / AUC each, + named<->Full gap + the 3 verbalizability ratios (1-Cllr / EER-reduction
+   / AUC-excess). Reuse vox1o_k10_full_ladder.py + ltf_ltas.py; only the cohort payload changes.
+E2 -- residual R^2: re-fit the forensic-phonetics -> residual regression on the all-utts residual; report R^2
+   (sealed K=10 was ~2.5%; expect it to stay small). Same fit-set / same named features.
+E3 -- B1 reasoner (consolidated main tree /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner; branch system2 retained only as an archive ref): RE-FIT the 3-tier calibrated-LR fusion + run
+   verify_trace on the all-utts per-trial tier scores. Report fusion EER, T3-alone EER, verify_trace pass rate,
+   Cllr, and the fusion coefficients. EXPECTED (do not tune toward): weight still concentrates on T3 (~0.9+) =
+   "the decision lives in the un-nameable residual" is cohort/backbone-agnostic. Reuse the sealed B1 code
+   (src/spkreasoner/system2/{b1.py,calibration.py}); only the input scores change.
+E7 -- System 0 cost-accuracy curve on the all-utts scores (full 37,611). EXPECTED null (do not engineer a win):
+   T3-only = cheapest tier AND lowest EER; any cascade is dominated -> "optimal = go straight to residual",
+   framed as confirming verbalizability. Reuse the sealed System 0 runner.
+
+================================================================================
+## OUTPUTS
+================================================================================
+Under outputs/verbalizability_allutts/ (and mirror E3/E7 into /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner/outputs/system2/):
+- cohort_allutts_{w2vbert,wavlm}.npz                  (the new cohort payloads + a build manifest: #speakers,
+                                                        utts/speaker stats, source ark/scp, centering)
+- metrics_full_ladder_allutts_{w2vbert,wavlm}.json     (E1 + E2 per backbone)
+- reasoner_allutts_{w2vbert,wavlm}.json                (E3 fusion coef + EERs + verify_trace)
+- system0_allutts_{w2vbert,wavlm}.json                 (E7 cost-accuracy curve)
+- allutts_vs_k10_table.md   = the headline deliverable: for BOTH backbones, EVERY number side-by-side
+  OLD K=10 -> NEW all-utts (S_T1/S_T2/S_T12/S_full/S_resid, gap, ratios, fusion coef, T3-alone, verify_trace,
+  System0 curve, residual R^2), so the paper's placeholders can be swapped in one edit. Mark which numbers moved.
+
+================================================================================
+## INTEGRITY / SCOPE GUARD (do NOT weaken)
+================================================================================
+- This is a COHORT-CONFIG ALIGNMENT (K=10 -> all-utts, toward the SLT cohort), NOT a new method and NOT a new
+  scorer. Do NOT change any named-scorer DEFINITION, the disjoint fit-set, TOP_N, the residual orthogonalisation,
+  the iron law, or the B1 logic. Only the AS-Norm cohort vectors change.
+- Report every changed number as OLD K=10 -> NEW all-utts. Do NOT cook a sanity match: if W2V-BERT Full doesn't
+  reproduce ~0.2% (or WavLM Full leaves the ~1.07-1.165% region), STOP and report the discrepancy with the
+  cohort-build manifest.
+- Do NOT touch E4 (dissociation), E5 (encoder-probe), E6 (B2 faithfulness), E8 (LLM arms) -- backbone-independent.
+- Env: ladder + E2 + E3 + E7 = our PyTorch 2.7.1 container + .deps/asr (CPU-heavy; kaldiio for the W2V-BERT ark).
+  WavLM re-extraction (only if D2=rebuild) = the sealed WavLM-MHFA extraction env (GPU). Do NOT use torch 2.6.0;
+  do NOT put .deps/reasoner on PYTHONPATH.
+
+================================================================================
+## GATE / REPORT
+================================================================================
+GREEN if: the all-utts cohort builds with full coverage of the cohort speaker set; W2V-BERT Full reproduces its
+sanity (~0.2%); WavLM Full (if rebuilt) lands in the ~1.07-1.165% region; the B1 fusion weight still concentrates
+on T3; the System 0 null holds; and allutts_vs_k10_table.md reports every OLD->NEW delta honestly.
+YELLOW if: a sanity anchor drifts beyond tolerance but the relative story (named near-chance, residual carries the
+decision) survives -- report it straight.
+RED if: a sanity anchor breaks unexplained, OR a named-scorer definition / fit-set / iron law / B1 logic was
+changed, OR any number is forced.
+
+FIRST print your reading of D1/D2/D3 + the cohort-build plan and STOP for Principal confirmation. After confirmation,
+run and print allutts_vs_k10_table.md + STATUS GREEN/YELLOW/RED + branch `system2` for the E3/E7 parts.

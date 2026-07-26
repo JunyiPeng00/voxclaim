@@ -1,0 +1,68 @@
+You are an autonomous executor on LUMI for spkreasoner. CPU-ONLY consolidated re-run (no GPU, no re-extraction, no
+training): re-do the backbone-dependent experiments on the NOW-PRIMARY W2V-BERT-2.0+MHFA backbone with an
+ALL-UTTERANCES-PER-SPEAKER AS-Norm cohort (replacing the old K=10 cohort). Scope = **W2V-BERT ONLY** (WavLM-Base is
+set aside this round; its existing K=10 numbers stay as the secondary robustness column for now). Products under
+spkreasoner; voxprofile / sv / project_465002055 READ-ONLY.
+
+WHY: Principal made W2V-BERT the primary backbone (Vox1-O ~0.2% EER) and changed the AS-Norm cohort from "K=10
+utts/speaker" to "ALL utts/speaker". This shifts every AS-Norm-dependent number, so the verbalizability budget (E1),
+the calibrated reasoner (E3), the orchestration null (E7), and the residual-explanation R^2 (E2) must be recomputed
+on W2V-BERT with the all-utts cohort. The named scorers (T1/T2) are raw-audio probes (backbone-independent) and stay
+near chance regardless; reuse their trial-side features.
+
+================================================================================
+## INPUTS (all LOCAL, read-only)
+- W2V-BERT embeddings (kaldi; .scp .ark paths already rewritten to local + verified to resolve):
+  third_party/w2vbert_sv/mhfa_W2VB_ft_v5/embeddings/vox1/xvector.scp        (Vox1 per-utt; covers all 4708 trial utts)
+  third_party/w2vbert_sv/mhfa_W2VB_ft_v5/embeddings/vox2_dev/xvector.scp     (VoxCeleb2-dev per-utt)
+  third_party/w2vbert_sv/mhfa_W2VB_ft_v5/embeddings/vox2_dev/spk_xvector.ark (per-speaker mean over ALL utts = the ALL-UTTS COHORT, ready)
+  (also the E9 fresh re-extracted sets in outputs/verbalizability_w2vbert/emb/{vox1_O_test,vox2_cohort,vox1_fit}/ — cross-check.)
+- Trial list: /scratch/project_465002316/junyi/sv/CSL2026/.../vox1/trials/vox1_O_cleaned.kaldi (37,611).
+- Reuse code (read-only; adapt to feed W2V-BERT kaldi embeddings + all-utts cohort, do NOT re-extract with a model):
+  - E9 helper that already reads W2V-BERT kaldi embeddings + runs the ladder: scripts/w2vbert_robustness.py
+  - budget ladder: src/spkreasoner/vox1o_k10_full_ladder.py (K_COHORT=10/TOP_N=300; named-subspace residual; AS-Norm)
+  - reasoner (per-tier calibrated LR + fusion head + verify_trace): /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner/src/spkreasoner/system2/{b1.py,calibration.py,verifier.py}
+  - System0 cost-accuracy (reveal-all / T3-only / confidence cascade): /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner/src/spkreasoner/system2/{b2.py,orchestrate.py}
+  - residual-R^2 (LTF/LTAS explain residual, Path B): src/spkreasoner/ltf_ltas.py
+  - named-subspace fit-set ids + trial-side T1/T2 features + LTF features: outputs/verbalizability_vox1o_asnorm_k10_sv/ + verbalizability_vox1o_ltf_ltas/ (backbone-independent; reuse)
+- env: our PyTorch 2.7.1 + kaldiio (pip --target if missing). CPU only.
+
+## ALL-UTTS COHORT (the key change)
+- Embedding scorers (full, residual): AS-Norm cohort = the per-speaker ALL-utts mean = spk_xvector.ark. First VERIFY
+  it is the all-utts mean (count utts/speaker folded into spk_xvector vs the per-utt xvector.scp; report the mean
+  utts/speaker, which should be >> 10). Apply the same mean-subtract + top-300 AS-Norm as the substrate.
+- Named scorers (T1/T2): rebuild their cohort over ALL cohort utts if the cohort-speaker trait/VQ features are
+  available/cheap; otherwise reuse the existing K=10 named cohort and DOCUMENT the choice (named is near-chance and
+  cohort-robust, so this is minor — but state exactly what was used).
+- Residual subspace: re-fit the named->embedding regression on W2V-BERT embeddings, on the SAME disjoint fit-set ids
+  (防循环); residual = orthogonal component.
+
+================================================================================
+## EXPERIMENTS TO RECOMPUTE (W2V-BERT, all-utts cohort)
+1. **E1 — verbalizability budget**: 5 scorers (T1 / T2 / T1+T2 / Full / Residual), EER + minDCF(0.01) + Cllr + AUC,
+   + the three verbalizability ratios (1-Cllr / EER-reduction / AUC-excess) + the named<->Full EER gap.
+   SANITY: Full EER with the all-utts (spk_xvector) cohort should be ~= the recipe's asnorm300 result (≤ the 0.221%
+   raw cosine; likely ~0.2%). If wildly off -> STOP and report.
+2. **E3 — calibrated 3-tier LR reasoner**: per-tier calibrated log-LR (logistic on VoxCeleb2 trials) for compare_T1/
+   T2/T3(residual+nearest exemplar) -> fusion head -> fused EER + Cllr + the learned fusion weights over (T1,T2,T3)
+   + verify_trace pass rate. EXPECT weight ~0.9+ on the residual (T3) and fused EER ~= Full. Report whatever it is.
+3. **E7 — orchestration cost-accuracy null (System0)**: reveal-all / T3-only / confidence-cascade(tau sweep) over the
+   full 37,611 -> confirm T3-only is cheapest AND lowest-EER (cascade strictly dominated), i.e. the null holds on
+   W2V-BERT too.
+4. **E2 — residual-explanation R^2**: regress LTF (+LTAS) onto the W2V-BERT residual -> R^2 (how much the most
+   reliable forensic-phonetic features explain the W2V-BERT residual). Report R^2 (was ~2.5% on WavLM).
+
+## OUTPUT (outputs/verbalizability_w2vbert/allutts/)
+- metrics_allutts.json + a paper-ready summary table (the refreshed Table 1 W2V-BERT column: T1/T2/T12/Full/Residual
+  EER/minDCF/Cllr/AUC; the fusion weights for §5.3; the System0 curve points for §5; the residual R^2 for §2;
+  the named<->Full gap + ratios for §5.1). Also write a short report_allutts.md stating exactly which cohort was used
+  for embedding vs named scorers, the mean utts/speaker in the cohort, and the sanity Full-EER.
+
+GATE: GREEN if Full sanity holds (~recipe asnorm300), named stays near-chance, residual carries verification, fusion
+weight concentrates on residual, System0 null holds. These refresh the "pending all-utts" placeholders in
+speaker_reasoner.tex / outline / TODO / HANDOFF. STOP and report on any sanity failure; do not paper over a mismatch.
+
+SCOPE GUARD: W2V-BERT only this round; do NOT re-run WavLM, do NOT touch E4 dissociation / E5 encoder-probe / E6 / E8
+(backbone-independent). voxprofile + sv + project_465002055 READ-ONLY.
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_w2vbert_allutts_rerun_dispatch.txt

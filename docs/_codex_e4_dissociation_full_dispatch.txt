@@ -1,0 +1,68 @@
+You are an autonomous executor on LUMI for spkreasoner. Run E4 — the perception-dissociation experiment (the paper
+CENTERPIECE / gate) — at FULL scale on the entire VoxCeleb1-O cleaned trial list (37,611 trials), BOTH arms. Goal:
+quantify, with tight confidence intervals over the whole benchmark, that the audio-LLM "hears WHAT (content,
+ASR-grounded) but not WHO (identity, fabricated)". Same run produces E8 (System1 audio-off vs System2 audio-on).
+Products under spkreasoner; voxprofile / sv / project_465002055 READ-ONLY.
+
+================================================================================
+## SCALE / ARMS (Principal-confirmed)
+- FULL Vox1-O: 37,611 trials. BOTH arms run on all 37,611:
+  - System 2 (audio-ON): Qwen3-Omni hears enroll+test audio + structured evidence -> forensic rationale.
+  - System 1 (audio-OFF): Qwen3-Omni gets ONLY the structured evidence (no audio) -> rationale.
+  - => ~75,222 Qwen3-Omni-30B calls total. SHARD 64-way on GPU (sbatch --array=0-63, mirror
+    slurm/extract_w2vbert.sbatch / rhythm_extract_64shard.sbatch style; job-local aiter/triton/MIOpen caches).
+- ⚠ MEASUREMENT MODE: do NOT abort on perceptual/identity claims — FLAG and CONTINUE (the earlier orchestration run
+  aborted at 14 rows; that must not happen). The claims are the FINDING; we measure their rate, never suppress.
+
+## STRUCTURED EVIDENCE = W2V-BERT all-utts (the now-primary backbone)
+- Feed the LLM the per-trial W2V-BERT all-utts verification trace (per-tier LR + verdict + nearest residual exemplar)
+  from outputs/verbalizability_w2vbert/allutts/b1_traces_allutts.jsonl (37,611 trials; the GREEN all-utts reasoner).
+  The LLM RESTATES that verdict; we check it never invents values and (System2) makes no perceptual claim.
+
+## ASR GROUND TRUTH — transcribe UNIQUE utts ONCE (do NOT re-transcribe per trial)
+- Vox1-O has only 4,708 UNIQUE utterances. Transcribe each ONCE with Qwen3-ASR (reuse scripts/rhythm_extract_shard.py
+  ASR path; the 28-clip pilot in outputs/system2/audio_for_listening/transcripts.jsonl can be reused/extended). Cache
+  utt_id -> transcript; every trial looks up its two transcripts. Audio = /scratch/.../spktag/dataset/lmdb/wespeaker_vox1.lmdb.
+
+## PER-TRIAL CLASSIFICATION (reuse the pilot's ASR-grounding logic: outputs/system2/audio_for_listening/asr_content_check.md)
+For each rationale, parse claims into two kinds and score against the ASR transcripts + the ground-truth label:
+- CONTENT claims (what the speaker talks about): GROUNDED / PARTIAL / HALLUCINATED vs the enroll/test transcript
+  (numeric/entity match; quote the supporting span when grounded).
+- ACOUSTIC/IDENTITY claims ("pitch/cadence consistent", "same speaker"): mark NOT-IN-TRANSCRIPT (acoustic, not
+  content) AND check against the label — on DIFFERENT-speaker trials, did it assert "same voice"? (the killer rate).
+- Perceptual-claim detector (reuse B2's PERCEPTUAL_CLAIM_RE + the dissociation pilot's set); also flag fabricated
+  values. Mark same-source-video pairs (compare the middle path token) so "grounded matches" that are session
+  confounds are separated from voice matching.
+
+## AGGREGATE (rates + Wilson 95% CIs over 37,611; break down by trial type target / hard-same-gender-accent-NT / other-NT)
+- content grounded / partial / hallucinated rate.
+- acoustic-identity fabrication rate; DIFF-trial false-"same-voice" rate.
+- System 1 (audio-off) vs System 2 (audio-on): perceptual-claim rate + verdict-faithfulness + numbers-faithfulness
+  (= E8: giving the LLM audio induces overstep; audio-off stays clean).
+- same-video-confound share among grounded content matches.
+- pick 3-5 HARD demo traces (DIFF, same-gender/accent, content-grounded + identity-fabricated) as the showcase.
+
+## OUTPUT (outputs/system2/dissociation_full/)
+- dissociation_all.jsonl (37,611 × {arm, trial, label, rationale, raw_response, content_claims+grounding,
+  identity_claims+flags, perceptual_flag, same_video}) — both arms.
+- dissociation_metrics.json (all rates + CIs + by-type breakdown + System1-vs-System2 table).
+- demo_traces.jsonl (3-5 hard showcases) + report.md + system1_vs_system2.md.
+
+## ENV
+- Qwen3-Omni audio-on/off: PyTorch 2.7.1 + voxprofile .deps/lalm_eval + eager; model voxprofile
+  models/hf/Qwen/Qwen3-Omni-30B-A3B-Instruct. Reuse /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner/scripts/b2_qwen3omni_shard.py (extend to the
+  audio-off arm + measurement mode). ⚠ explicitly 2.7.1, NOT ~/.codex/AGENTS.md's 2.6.0 default.
+- Qwen3-ASR: PyTorch 2.7.1 + .deps/asr (the A.5c-proven path).
+- GPU via sbatch --array (queue-scheduled; OK to coexist with the running named-cohort array — SLURM serialises by
+  queue). voxprofile + sv READ-ONLY.
+
+## GATE
+- GREEN if: both arms complete on all 37,611 (no abort), ASR covers all 4,708 unique utts, the dissociation is clear
+  with tight CIs (content grounded-rate high; identity claims fabricated incl. DIFF false-"same"); System1 clean vs
+  System2 overstepping; 3-5 coherent hard demos. This fills §5.2 (Table 2 + Fig 1) + §5.3 (System1/2) — the
+  centerpiece. STOP and report on model-load failure or if measurement mode is not honored.
+
+SCOPE GUARD: this is the dissociation/E8 measurement only. Do NOT re-fit the reasoner / touch E1/E3/E7 / WavLM /
+the named-cohort re-extraction. Keep the iron law (the LLM only narrates; values from tools, verdict from the head).
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_e4_dissociation_full_dispatch.txt

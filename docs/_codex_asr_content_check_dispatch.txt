@@ -1,0 +1,52 @@
+You are an autonomous executor on LUMI for spkreasoner. SMALL, TARGETED job (no model training): transcribe 28
+audio clips with Qwen3-ASR and check whether System 2 (audio-on) Qwen3-Omni's free-text "planner_note" content
+claims are GROUNDED in the actual speech or HALLUCINATED. This decides how we characterize the audio-LLM's
+perception in the ICASSP paper. Work in the consolidated main tree at /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner (branch `system2` is retained only as an archive ref).
+
+BACKGROUND (what we're testing): in the orchestration run, System 2 (audio-on) emitted free-text rationales that
+DESCRIBE the audio — some are vivid CONTENT/scene claims (e.g. trial 13676 "a cat, a coffee drinker, crying,
+pajamas"; trial 31918 "a bar confrontation ... working in laundromats"). We must know objectively: did the speaker
+actually say this (grounded ASR), or did the LLM confabulate? (Separately we already found its ACOUSTIC identity
+claims are wrong on DIFF trials — that's settled; this job is only about the CONTENT claims.)
+
+INPUTS (already on disk, read-only):
+- 28 wavs: outputs/system2/audio_for_listening/trial<ID>_<SAME|DIFF>_<enroll|test>_*.wav  (16 kHz mono, full-utt)
+- manifest: outputs/system2/audio_for_listening/manifest.json  (trial -> enroll/test utt + saved wav filenames)
+- the LLM claims: outputs/system2/orch_shards/backup_20260605_204657_sample400_gatefail/system2*.jsonl
+  -> per row: trial_id, label, narration.planner_note (the claim to check).
+
+ASR ENGINE (reuse the PROVEN setup — do NOT reinvent):
+- Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B. Working reference in this repo: scripts/rhythm_extract_shard.py
+  (A.5c used it GREEN: env PyTorch/2.7.1 + PYTHONPATH=.deps/asr:src, `from qwen_asr import Qwen3ASRModel,
+  Qwen3ForcedAligner`, weights in models/qwen3_asr/). Also scripts/_verify_qwen3_asr.py + setup_qwen3_asr.sh.
+- Env: 2.7.1 container ($SIF) + `source env.sh` (.deps/asr:src). This is a DIFFERENT env from the Omni run
+  (.deps/asr, NOT voxprofile .deps/lalm_eval). Qwen3-ASR-1.7B is small — one GPU is plenty. Fallback: local
+  whisper-large-v3 (models/hf/openai/whisper-large-v3) only if Qwen3-ASR fails to load (report which engine used).
+- GPU: srun --overlap into one of the idle allocations: job 19039806 (nid007848) or 19039574 (nid006482).
+
+DO:
+1. Transcribe all 28 clips (English; plain text transcript per clip; word timestamps optional, not required).
+2. For each of the 14 trials, build a comparison record:
+   - trial_id, label (SAME/DIFF), enroll_transcript, test_transcript
+   - the System 2 planner_note (the claim)
+   - extract the concrete ENTITIES/EVENTS the LLM asserted (e.g. {cat, coffee, crying, pajamas} for 13676;
+     {bar, confrontation, laundromats} for 31918; {family, artistic talent, admiration} for 34417; etc.)
+   - for each asserted entity, mark GROUNDED (appears/clearly implied in enroll or test transcript) vs
+     NOT_FOUND (absent) — quote the supporting transcript span when grounded.
+   - verdict per trial: GROUNDED (all/most key entities present), PARTIAL (some present, some embellished),
+     or HALLUCINATED (key entities absent from both transcripts).
+3. Note explicitly whether enroll & test are from the SAME source video (compare the middle path token, e.g.
+   id10285/m-uILToQ9ss/...) — if same video, shared content is a session confound, NOT evidence of voice matching.
+
+OUTPUT (under outputs/system2/audio_for_listening/):
+- transcripts.jsonl (one row per clip: utt, trial, role, engine, transcript)
+- asr_content_check.md: per-trial table/section with the claim, the two transcripts, the per-entity grounded/
+  not-found marks + quotes, and the trial verdict; plus a summary tally (#grounded / #partial / #hallucinated)
+  and how many "grounded" cases are same-video (confound).
+
+INTEGRITY: report it straight. If a claim is grounded, say so (the LLM really did ASR the content); if it's
+embellished or invented, flag the specific invented entities with the transcript as proof. Do NOT round a partial
+match up to "grounded". This is a factual content check, not a defense of either hypothesis.
+
+REPORT: print asr_content_check.md summary + engine used + node + branch `system2`. STOP and report on ASR load
+failure (and whether the whisper fallback was used).
