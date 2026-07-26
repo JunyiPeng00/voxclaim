@@ -22,3 +22,33 @@ __pycache__/
 /logs/
 /pm/
 /staging/
+
+# Local paper binaries outside the active manuscript build graph
+/paper/de Jong-Lendle (2022) - speaker identification.pdf
+/paper/icassp/figs/fig1_overview.pptx
+/paper/icassp/figs/fig_apparatus.pdf
+/paper/icassp/figs/fig_apparatus.png
+/paper/icassp/figs/fig_det.pdf
+/paper/icassp/figs/fig_det.png
+/paper/icassp/figs/fig_dissociation.pdf
+/paper/icassp/figs/fig_dissociation.png
+/paper/icassp/figs/fig_embed.pdf
+/paper/icassp/figs/fig_embed.png
+/paper/icassp/figs/fig_embed_1x2.pdf
+/paper/icassp/figs/fig_embed_1x2.png
+/paper/icassp/figs/fig_embed_2x2.pdf
+/paper/icassp/figs/fig_embed_2x2.png
+/paper/icassp/figs/icon_logistic_circle.pdf
+/paper/icassp/figs/icon_logistic_circle.png
+/paper/icassp/figs/icon_logistic_preview.png
+/paper/icassp/figs/icon_logistic_sigma.pdf
+/paper/icassp/figs/icon_logistic_sigma.png
+/paper/icassp/figs/icon_logistic_square.pdf
+/paper/icassp/figs/icon_logistic_square.png
+/paper/icassp/figs/wave_all_preview.png
+/paper/icassp/figs/wave_audio_red.pdf
+/paper/icassp/figs/wave_audio_red.png
+/paper/icassp/figs/wave_speakerA_blue.pdf
+/paper/icassp/figs/wave_speakerA_blue.png
+/paper/icassp/figs/wave_speakerB_brown.pdf
+/paper/icassp/figs/wave_speakerB_brown.png
