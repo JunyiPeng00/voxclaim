@@ -1,0 +1,94 @@
+You are an autonomous executor on LUMI for the spkreasoner project (Speaker Reasoner / System 2).
+This is the ICASSP method build. Work in an ISOLATED git worktree to run in parallel with the encoder-probe codex.
+
+WORKTREE SETUP (first thing; keeps you off the main working tree the encoder-probe codex is using):
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner
+  git worktree add ../spkreasoner-sys2 -b system2 2>/dev/null || (cd ../spkreasoner-sys2 && git checkout system2)
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-sys2
+  # do ALL System 2 work here. Read-only inputs (R8/A.6 caches, voxprofile) by absolute path.
+
+CONTEXT (read first):
+- DESIGN SPEC (authoritative): spktag/voxprofile/memory/project-speaker-reasoner.md → "## System 2 verification reasoner 设计 spec".
+- Substrate (FINAL, read-only, in the MAIN repo /pfs/.../spkreasoner/outputs/): R8 corrected pitch/F0 +
+  full-utterance Vox1-O trial embeddings + VoxCeleb2 K10 cohort + AS-Norm machinery
+  (outputs/verbalizability_vox1o_pitchfix/ + outputs/verbalizability_vox1o_asnorm_k10_sv/ + A.6 LTF/LTAS cache
+  outputs/verbalizability_vox1o_ltf_ltas/). Scorer code: src/spkreasoner/vox1o_k10_full_ladder.py + ltf_ltas.py.
+- Reasoner skeleton to port/extend: voxprofile src/reasoner/{schema,verifier,agent,acverify}.py
+  (claim/plan/evidence/decision/verify trace; MiMoToolPlanner). Port into spkreasoner (do NOT import voxprofile).
+- Final 底座 numbers (sanity targets): S_full 1.165% EER; S_resid 4.586%; T2(+LTF) S_T12 18.42%; named near-chance.
+
+IRON LAW (verification version — violating = fail):
+- Perception -> deterministic comparator tools. Decision + calibrated score -> calibrated LR fusion head.
+  Orchestration (+ writing the trace) -> the LLM only. The audio-LLM (B2) HEARS the audio ONLY to decide which
+  tier to compare / what to cross-examine / when to stop. It NEVER produces attribute values (tools do) and
+  NEVER produces the same/diff score (the head does). "Hears, but does not decide with its ears."
+
+ENVIRONMENT: PyTorch/2.7.1 + PYTHONPATH=.deps/asr:src (source env.sh). B2 audio-LLM deps live in voxprofile
+.deps/lalm_eval (NOT spkreasoner .deps/asr) — reuse voxprofile's standalone audio-LLM loaders for B2.
+voxprofile + sv/CSL2026 are READ-ONLY. GPU via local node or srun --overlap into a running allocation.
+
+================================================================================
+## PHASE B1 — Deterministic verification-reasoner core (GATE; no LLM yet)
+Build the verification reasoner that all systems share. Then it IS System-0 (fixed-policy).
+
+1. SV trial type: (enroll_utt, test_utt) + claim "same speaker?". Use Vox1-O cleaned trials (37,611) for eval;
+   VoxCeleb2 trials (same/diff pairs) for calibrating the per-tier LRs.
+2. Per-tier comparator tools — each takes (enroll, test) features and emits a per-tier CALIBRATED log-LR
+   = log P(score | same) / P(score | different), calibrated by logistic regression on VoxCeleb2 trials
+   (Brümmer-style score->LLR; reuse the AS-Norm/calibration logic in vox1o_k10_full_ladder.py):
+   - compare_T1: categorical trait consistency (gender/age/accent/MULTITOOL-pitch from R8) -> LR1
+   - compare_T2: phonetic-style distance (VQ25 + robust CREPE F0 + LTF) -> LR2   (LTAS optional/marginal)
+   - compare_T3: residual-subspace embedding cosine (AS-Norm) + NEAREST EXEMPLAR id -> LR3
+3. Calibrated LR fusion head: total log-LR = fuse(LR1, LR2, LR3) (sum or logistic fusion, calibrated);
+   verdict = graded strength of evidence (NOT binary). Replaces binary protocol_decision (keep binary compat).
+4. verify_trace (extend): decision consistent with the per-tier LR contributions; every value traces to a tool.
+5. Trace schema v2: claim/plan/evidence/decision/verify with a `residual` evidence type (continuous LR + exemplar).
+6. B1 EVAL on Vox1-O 37,611: EER + Cllr(min/actual) for the 3-tier fusion. SANITY: 3-tier fusion EER should be
+   ~1.1-1.3% (T3 dominates -> near full-embedding 1.165%); if wildly off, STOP and report (calibration/feature bug).
+   Also report a fixed-policy System-0 baseline (e.g., always reveal T1+T2+T3 / a fixed order).
+   Produce 3 demo forensic traces on HARD same-gender/same-accent different-speaker trials showing
+   T1/T2 consistent (weak same) but T3 residual low + nearest-exemplar = different.
+
+B1 GATE: GREEN if 3-tier fusion EER ~1.1-1.3% + sane Cllr + verify_trace passes + demo traces are coherent.
+If B1 RED -> STOP and report (do NOT proceed to B2 on a broken core).
+
+================================================================================
+## PHASE B2 — Audio-LLM orchestrator (System 2) — only after B1 GREEN
+1. Audio-LLM planner (reuse voxprofile MiMoToolPlanner pattern, role-limited): the audio-LLM is given
+   [enroll+test audio (orchestration context only) + gathered evidence (structured) + tool menu
+   {compare_T1/T2/T3} + remaining budget] -> emits a `reveal(compare_T?)` / cross-examine / STOP. temp=0,
+   schema-constrained, malformed-retry-once. It NEVER emits attribute values or the verdict.
+   AUDIO-LLM = **Qwen3-Omni-30B-A3B** (reuse voxprofile qwen3_omni_standalone loader; deps in .deps/lalm_eval).
+   Rationale: it is natively omni, so the SAME model with audio OFF is System 1 (perfect capability control);
+   it is the strongest open audio-LLM in our benchmark; MoE ~3B-active keeps the 37k×budget sweep feasible.
+   (For fast dev iteration you MAY first wire the loop with Qwen2-Audio-7B, but produce final numbers with Qwen3-Omni.)
+2. After STOP/budget -> the B1 calibrated LR fusion head scores the REVEALED tiers -> verdict. The audio-LLM
+   writes the forensic trace + verbal strength. verify_trace checks (a) stated decision == head verdict,
+   (b) values from tools, (c) if the LLM asserts any perceptual claim, reconcile against the probe (probe wins/flag).
+3. SYSTEM 0/1/2 comparison (the key experiment). LOCKED SCOPE (cost-bounded):
+   - Systems: System 0 (fixed-policy), System 1 (**Qwen3-Omni audio OFF**), System 2 (**Qwen3-Omni audio ON**) —
+     same model ± audio for 1 vs 2; all share the B1 LR fusion head.
+   - **COST IDENTITY**: at FULL budget all systems reveal all tiers -> answer == System 0. So DO NOT run the LLM
+     at full budget. System 0 (deterministic) reports EER/Cllr on ALL 37,611 (the B1 ~1.165% number).
+   - **LLM runs ONLY at budgets {1,2}** on a FIXED STRATIFIED SUBSET of ~3,000 trials (seed-fixed; ~1.5k target +
+     ~1.5k nontarget, OVER-SAMPLE same-gender / same-coarse-trait nontargets — that's where orchestration matters;
+     report subset composition). Score System 0 on the SAME subset at {1,2} too (apples-to-apples, paired).
+   - Budget B = number of compare_T? tiers the orchestrator may reveal (full = 3).
+   - Cost cap: ~3k x 2 budgets x 2 LLM systems x ~2 steps ~= 24k Qwen3-Omni calls — bounded.
+   - **Primary comparisons**: (a) audio vs text = System2 vs System1 at B in {1,2}; (b) adaptive vs fixed =
+     System1/2 vs System0 at B in {1,2}. Paired on the same subset.
+   - DEFERRED to TASLP (do NOT do now): full {1,2,3,full} sweep on all 37k; cross-lingual CN-Celeb; human/forensic
+     trace eval; LoRA-SFT of the orchestrator.
+
+================================================================================
+## METRICS / REPORT (outputs/system2/metrics.json + report.md; write under the worktree, note final paths)
+- B1: 3-tier fusion EER/Cllr (≈1.165% target) + System-0 baseline + 3 demo forensic traces + verify_trace pass rate.
+- B2: per-budget {1,2,full} EER/Cllr for System 0 / 1 / 2 (does audio orchestration help at small budget?);
+  efficiency (avg tools to a confident-correct verdict); escalation behavior (hard trials -> more T3 reveals?);
+  faithfulness pass rate; 3 demo audio-orchestrated forensic paths.
+- STATUS GREEN/YELLOW/RED + GATE: is the Speaker Reasoner (System 2) interpretable + calibrated + faithful, and
+  does audio orchestration help / parity / hurt vs text (System1) and fixed (System0)? (Parity/slight-gain is on-narrative.)
+
+CONSTRAINTS: All NEW code + products under the spkreasoner-sys2 worktree (src/spkreasoner + outputs/system2).
+voxprofile + sv/CSL2026 READ-ONLY. Reuse R8/A.6 caches read-only. STOP and report on any STEP/GATE failure.
+When done, print the report and the worktree branch name so it can be merged back.

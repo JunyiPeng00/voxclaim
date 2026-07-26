@@ -1,0 +1,97 @@
+You are an autonomous executor on LUMI for the spkreasoner project (Speaker Reasoner / System 2). Build a CHEAP,
+CPU-ONLY trace-quality evaluation that decides, the moment the LLM orchestration arms land, whether the audio-LLM
+orchestration TRACE is "stunning" (keep + develop in ICASSP) or "mediocre" (cut the LLM orchestration to TASLP).
+Work in the consolidated main tree `/pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner` (branch `system2` is retained only as an archive ref). No GPU. Reuse existing artifacts only.
+
+WORKTREE:
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner   # consolidated main tree; do ALL work here
+
+================================================================================
+## WHY (read first)
+The orchestration result is, by design, mostly a NULL (B1 proved T3-only is cheapest AND most accurate, so no
+orchestrator beats "go straight to the residual"). The ONLY thing that could make the LLM orchestration a real
+ICASSP contribution is that its forensic TRACE is meaningfully better than a deterministic template — otherwise the
+audio-LLM is decoration. This eval measures exactly that, with a PRE-REGISTERED rubric, so the keep/cut decision is
+made by thresholds set BEFORE seeing the LLM data, not by post-hoc rationalization.
+
+CRITICAL HONESTY CLAUSE: this eval MUST be able to return "mediocre". Given the iron law (the LLM may only narrate
+tool evidence) and the null, the LIKELY honest outcome IS mediocre — that is a VALID, USEFUL result (it pre-empts
+the reviewer and triggers the cut-to-TASLP decision). Do NOT tune, weight, or cherry-pick metrics to flatter the
+LLM. Report components transparently; let the pre-registered rubric decide.
+
+## PRE-REGISTERED RUBRIC (write this verbatim into the code + report BEFORE running on real LLM rows)
+- RED (broken): floor fails — faithfulness pass rate < 0.95, OR any perceptual/audio claim, OR actions-legal < 1.0,
+  OR decisive-tier localization accuracy < 0.98. (The LLM is corrupting evidence; orchestration unusable.)
+- MEDIOCRE (cut LLM orchestration to TASLP; ICASSP keeps only C1 + deterministic reasoner + System-0 curve +
+  encoder-probe): floor passes BUT the agency/trace adds nothing measurable — i.e. ANY of:
+    * path adaptivity is vacuous (>= 90% of trials take the SAME revealed-tier path, e.g. all reveal-all or all
+      go-straight-to-T3), OR
+    * difficulty-conditioned escalation is flat (T3-escalation on hard same-gender/accent nontargets is not
+      materially higher than on easy trials; < 1.2x), OR
+    * grounded value-add over template == 0 (no grounded statement in the LLM narration that the deterministic
+      template lacks) AND conflict-articulation rate on conflict cases is not materially above the template's.
+- STUNNING (keep + develop in ICASSP): floor passes AND difficulty-conditioned escalation is clearly higher on hard
+  cases (>= 1.5x) AND conflict-articulation rate on the conflict subset is high (>= 0.7) AND the human side-by-side
+  spot-check (below) judges the LLM trace clearly more legible/forensically useful than the template.
+(Thresholds are deliberate stakes-in-the-ground; if you think one is wrong, REPORT it — do not silently change it.)
+
+================================================================================
+## REUSE (read-only / existing functions — do NOT reimplement)
+- LLM/deterministic rows: outputs/system2/orch_traces.jsonl (row schema includes: arm, narration, revealed_tiers,
+  step_fusions, t3_revealed, tiers_revealed_count, tiers_to_confident_correct, verdict, strength, correct,
+  hard_same_gender_accent, fused_log_lr, trace, actions_legal, label, trial_id). When LLM arms run, rows for
+  arm in {system1, system2} appear here (merged); today only system0 rows exist — build + unit-test on those + a
+  small synthetic LLM-like fixture.
+- src/spkreasoner/system2/orchestrate.py internals to REUSE: faithfulness_check, rendered_report (THIS IS THE
+  DETERMINISTIC TEMPLATE — the LLM narration's baseline), decisive_tier, evidence_by_tier, fuse_evidence,
+  expected_numbers_for_trace, expected_speaker_ids_for_trace, load_b1_traces. B1 evidence: outputs/system2/
+  b1_traces_full.jsonl. Calibration: outputs/system2/calibration/.
+- voxprofile + sv/CSL2026 READ-ONLY. CPU only — runs on uan01 / any login node, no GPU, no model load.
+
+## BUILD: src/spkreasoner/system2/trace_eval.py + run.py subcommand `orch-trace-eval`
+Compute, per arm (system1, system2) over the merged LLM rows (and report system0 as the deterministic reference):
+
+A. FLOOR (correctness):
+   - faithfulness_pass_rate (reuse faithfulness_check), failure breakdown, perceptual-claim count (must be 0),
+     actions_legal_rate, decisive-tier localization accuracy (narration's stated decisive tier == argmax|tier
+     calibrated contribution| from the head).
+B. ADAPTIVITY (is the agency vacuous?):
+   - revealed-path distribution + Shannon entropy over revealed-tier sequences; fraction of trials on the modal
+     (most common) path; fraction that deviate from reveal-all.
+   - difficulty-conditioned T3-escalation: P(t3_revealed | hard same-gender/accent nontarget) vs P(t3_revealed |
+     easy); report the ratio.
+   - system1-vs-system2 path divergence: fraction of shared trials where the revealed path differs (expected ~0 =
+     audio inert; report it either way).
+C. VALUE-ADD vs TEMPLATE (the killer comparison):
+   - For each LLM row, render the deterministic template via rendered_report on the SAME revealed path. Compute:
+     (C2) grounded-content delta = grounded tokens (tier names, numbers, exemplar ids, verdict, strength,
+          conflict-flag) present in the LLM narration but NOT in the template; AND flag any LLM-only token that is
+          UNgrounded (not a tool value) as a faithfulness failure. Expectation by iron law: ~0 grounded value-add.
+     (C3) conflict-articulation rate: define the conflict subset = trials where sign(calibrated fused T1+T2) !=
+          sign(T3). On that subset, does the narration explicitly articulate the named-vs-residual conflict and its
+          residual resolution (grounded keyword/structure match)? Report the rate for the LLM AND for the template.
+D. HUMAN SPOT-CHECK EXPORT (the only non-automatic step, ~10 min for the Principal):
+   - trace_eval_sidebyside.md: the 3-5 showcase trials + a seed-fixed random 15, each showing {trial_id, label,
+     fused log-LR, revealed path} then LLM narration vs deterministic template side by side. This is what decides
+     the "more legible/useful" clause of STUNNING; the eval does NOT auto-judge naturalness (no LLM-judge — keep it
+     cheap and unbiased).
+E. VERDICT: apply the pre-registered rubric -> STUNNING / MEDIOCRE / RED, with the deciding component(s) named.
+   Report all components transparently; do not collapse into a single opaque score.
+
+## WIRING / OUTPUTS
+- run.py subcommand `orch-trace-eval` (args: --arms system1,system2 default both; --seed 606060; --sample-sidebyside
+  15). orch-merge SHOULD call it automatically when LLM rows are present (so the GPU merge produces the verdict).
+- Outputs (outputs/system2/): trace_eval_metrics.json (all components + rubric verdict + deciding component),
+  trace_eval_sidebyside.md (human spot-check), and append a "Trace-Quality Eval" section to report_orch.md.
+- Unit test (tests/): on system0 rows + a small synthetic fixture with (a) a faithful LLM-like row, (b) a row with
+  an ungrounded fabricated number, (c) a row with a perceptual claim, (d) a conflict-subset row with/without
+  articulation — assert the floor flags, conflict detection, template delta, and rubric branch each fire correctly.
+
+## RUN NOW (CPU, uan01 ok) + RUN LATER (auto on merge)
+- NOW: build + `PYTHONPATH=src python -m pytest -q` (all green) + run `orch-trace-eval` on the existing system0 rows
+  to validate the pipeline end-to-end (it will report system1/system2 as "no LLM rows yet").
+- LATER: when the GPU LLM arms merge, the verdict + side-by-side appear automatically.
+
+CONSTRAINTS: CPU only, no GPU, no model load. All NEW code/products under /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner. Reuse B1/orch artifacts
+read-only; do NOT touch the b1 block of metrics.json or rerun B1/B2/System-0. STOP and report on any failure. When
+done, print trace_eval_metrics.json + report_orch.md's new section + the branch name (`system2`).

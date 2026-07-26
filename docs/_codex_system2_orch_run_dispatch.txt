@@ -1,0 +1,49 @@
+You are an autonomous executor on LUMI for spkreasoner (Speaker Reasoner / System 2 orchestration). The build is
+DONE and unit-tested (5 passed) in the consolidated main tree `/pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner` (branch `system2` is retained only as an archive ref); deterministic System 0 already
+ran GREEN on full Vox1-O. THIS dispatch only RUNS the two Qwen3-Omni LLM arms on GPU and merges. Do NOT rebuild,
+do NOT rerun System 0 unless merge needs it, do NOT touch the B1 block.
+
+WHY: the prior pass ran on login node uan01 which has NO GPU (torch.cuda.is_available()=false), so System 1/2 were
+preflight-skipped. B2 ALREADY ran Qwen3-Omni GREEN on GPU in THIS worktree — replicate that exact env/launch.
+
+MAIN TREE: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner   (branch `system2` is retained only as an archive ref)
+
+## TARGET NODES (two RUNNING interactive GPU allocations; srun --overlap into them, like the B2 run)
+- job 19039806 -> nid007848  ->  run arm `system1` (Qwen3-Omni AUDIO OFF, text orchestration)
+- job 19039574 -> nid006482  ->  run arm `system2` (Qwen3-Omni AUDIO ON, audio orchestration)
+Run the two arms in PARALLEL (one arm per node; each instance uses device_map=auto across that node's GCDs, exactly
+as the B2 GREEN run did).
+
+## ENV (MUST match the B2 GREEN run — getting this wrong wastes the nodes)
+- Inside each allocation: source env.sh OUTSIDE the container (module load PyTorch/2.7.1-rocm-6.2.4 ... -> sets $SIF
+  + PYTHONPATH=.deps/asr:src), then `singularity exec $SIF bash -lc 'source env.sh && <python cmd>'`.
+- Model loads via the CONTAINER's transformers 4.57.6 (Qwen3OmniMoeProcessor + Qwen3OmniMoeThinkerForConditional
+  Generation, trust_remote_code=False) — orchestrate.py has its own Qwen3OmniClient; NO voxprofile loader needed.
+- Do NOT use uan01's torch 2.6.0; do NOT put .deps/reasoner on PYTHONPATH (numpy clash breaks torch). eager attn.
+- Model path: /pfs/.../spktag/voxprofile/models/hf/Qwen/Qwen3-Omni-30B-A3B-Instruct (exists).
+
+## COMMANDS
+On nid007848 (job 19039806):
+  python -m spkreasoner.system2.run orch-llm --arm system1 --sample 800
+On nid006482 (job 19039574):
+  python -m spkreasoner.system2.run orch-llm --arm system2 --sample 800
+(If a node is slow / time-pressured, drop to --sample 400 — interpretability-first needs representative faithfulness
++ good showcase traces, not a tight EER. Both arms must use the SAME --sample/--seed so they are comparable.)
+
+After BOTH arms finish:
+  python -m spkreasoner.system2.run orch-merge
+-> writes outputs/system2/{metrics_orch.json, report_orch.md} with the System 0/1/2 table, cost-accuracy curve,
+   per-arm faithfulness pass rate, and 3-5 hard adaptive showcase traces.
+
+## CONSTRAINTS / GATE (already wired in code — do not weaken)
+- Iron law: the LLM only chooses reveal/STOP/(optional)cross-examine + narrates; values come from comparators, the
+  verdict/strength from the calibrated fusion head over REVEALED tiers; NO perceptual/audio claims (regex-checked);
+  all numbers + exemplar ids are templated in (not retyped by the LLM).
+- DO NOT tune toward a fake efficiency win. The cost-accuracy null is EXPECTED (B1: T3-only is 1 tier AND lowest EER
+  1.165%); honest parity / "optimal = go straight to residual" is a PASS, framed as confirming verbalizability.
+- GREEN if: both arms run on GPU, faithfulness high + actions legal + zero perceptual claims, System1 ~= System2
+  (audio doesn't help orchestration = on-narrative), and 3-5 hard showcase traces dramatize C1 (try named ->
+  inconclusive/conflict -> escalate to residual -> decide on exemplar). RED if iron law broken / model won't load.
+
+REPORT: print report_orch.md + STATUS GREEN/YELLOW/RED + branch `system2`. Highlight the showcase-trace quality
+(path A is judged on the adaptive trace, not the EER number). STOP and report on any model-load/GATE failure.

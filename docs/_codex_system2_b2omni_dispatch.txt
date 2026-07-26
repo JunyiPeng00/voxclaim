@@ -9,7 +9,7 @@ Qwen3-Omni forensic-explanation call. `system2/b2.py` only has `run_b2_system0` 
 omni subcommand; `metrics_b2_system0.json -> llm_systems` is hardcoded "not_run". So B2 is BUILD-AND-RUN, not "run".
 
 WORKTREE (reuse the EXISTING one; do NOT create a new branch):
-  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-sys2   # branch `system2`, already checked out
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner   # consolidated main tree; branch `system2` is retained only as an archive ref
   git status   # confirm you are on `system2`; do ALL work here. Read-only inputs by absolute path.
 
 ROUTE A (locked): System 2 = DETERMINISTIC verification core (DONE) + ONE Qwen3-Omni explanation call per trial
@@ -54,7 +54,7 @@ IRON LAW (violating = FAIL the run):
 - GPU: srun --overlap into a running allocation, or a fresh small-g/standard-g node. voxprofile + sv/CSL2026 READ-ONLY.
 
 ================================================================================
-## BUILD (new code under spkreasoner-sys2/src/spkreasoner/system2/ + tests)
+## BUILD (new code under /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner/src/spkreasoner/system2/ + tests)
 1. AUDIO RESOLUTION: resolve enroll/test utt-ids (e.g. "id10270/x6uYqmx31kE/00001.wav") to waveforms using the
    SAME source the B1 ladder used (see src/spkreasoner/system2/data.py + vox1o_k10_full_ladder.py -> the Vox1 lmdb
    in configs/paths.yaml; or voxprofile LmdbResolver in the loader file). Full-utterance audio (R7), 16 kHz.
@@ -102,6 +102,6 @@ IRON LAW (violating = FAIL the run):
 - RED if model won't load (env/dtype/attn), faithfulness <90%, or the model makes perceptual claims it won't drop
   even with the constrained prompt -> STOP and report the exact errors + a sample of failing traces. Do NOT paper over.
 
-CONSTRAINTS: all NEW code + products under the spkreasoner-sys2 worktree (src/spkreasoner/system2 + outputs/system2).
+CONSTRAINTS: all NEW code + products under the consolidated main tree /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner (src/spkreasoner/system2 + outputs/system2).
 Do NOT rerun B1 or touch the b1 block of metrics.json. voxprofile + sv/CSL2026 READ-ONLY. STOP and report on any
 model-load or GATE failure. When done, print report_b2.md + the branch name (`system2`) for merge-back.

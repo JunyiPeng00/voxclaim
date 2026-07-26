@@ -10,8 +10,7 @@ not decisions.
 
 WORKTREE SETUP (first):
   cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner
-  git worktree add ../spkreasoner-sys2 -b system2 2>/dev/null || (cd ../spkreasoner-sys2 && git checkout system2)
-  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-sys2
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner
   # do ALL work here. Read-only inputs (R8/A.6 caches, voxprofile) by absolute path.
 
 CONTEXT (read first):
@@ -40,7 +39,7 @@ or srun --overlap into a running allocation.
 
 ================================================================================
 ## PHASE B1 — Deterministic verification-reasoner core (GATE; no LLM)
-0. **B1 IS ALREADY DONE & GREEN** in the worktree (spkreasoner-sys2/outputs/system2/metrics_b1.json: fusion EER
+0. **B1 IS ALREADY DONE & GREEN** in the consolidated main tree (/pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner/outputs/system2/metrics_b1.json: fusion EER
    1.212%, faithfulness 100%, fusion coefs T1≈0/T2 0.075/T3 0.984). VERIFY those artifacts exist & GREEN, then
    **SKIP B1 rebuild and go straight to B2.** (Steps 1-5 below are the spec for reference / re-run only if missing.)
 1. SV trial type: (enroll_utt, test_utt) + claim "same speaker?". Eval on Vox1-O cleaned trials (37,611);
@@ -64,7 +63,7 @@ B1 GATE: GREEN if fusion EER ~1.1-1.3% + sane Cllr + verify_trace passes. If RED
 ================================================================================
 ## PHASE B2 — Single Qwen3-Omni forensic explanation (ROUTE A; after B1 GREEN)
 0. STEP-0 SMOKE (on a GPU node): load Qwen3-Omni Thinker + run ONE generate on one (enroll,test) pair + dummy
-   evidence -> non-empty text. B1 ALREADY ran (worktree spkreasoner-sys2/outputs/system2/) so reuse its
+   evidence -> non-empty text. B1 ALREADY ran (consolidated main tree /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner/outputs/system2/) so reuse its
    precomputed per-trial evidence/LRs/exemplars/verdict (b1_trial_lrs.jsonl, b1_traces_full.jsonl) — do NOT
    recompute the deterministic core. You MUST actually run Qwen3-Omni this pass; do NOT mark it `not_run`.
    If Qwen3-Omni fails to GPU-load after a real attempt, report the exact error (and only then may you fall back
@@ -92,6 +91,6 @@ B1 GATE: GREEN if fusion EER ~1.1-1.3% + sane Cllr + verify_trace passes. If RED
   matches the deterministic evidence and contains no perceptual claims), with fusion ≈ full-embedding (1.165%)?
   Tie traces to the verbalizability headline (decision lives in the un-nameable residual, shown by exemplar).
 
-CONSTRAINTS: All NEW code + products under the spkreasoner-sys2 worktree (src/spkreasoner + outputs/system2).
+CONSTRAINTS: All NEW code + products under the consolidated main tree /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner (src/spkreasoner + outputs/system2).
 voxprofile + sv/CSL2026 READ-ONLY; reuse R8/A.6 caches read-only. STOP and report on any STEP/GATE failure.
 When done, print the report + the worktree branch name for merge-back.

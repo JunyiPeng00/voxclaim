@@ -3,8 +3,7 @@ B1 (deterministic verification core) is ALREADY DONE & GREEN. Your job = the sin
 explanation pass + faithfulness, sharded across 12 GPU nodes, then merge.
 
 WORKTREE (B1 lives here; do all work here):
-  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-sys2 2>/dev/null \
-    || (cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && git worktree add ../spkreasoner-sys2 system2 && cd ../spkreasoner-sys2)
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner
   # B1 artifacts already present: outputs/system2/{metrics_b1.json, b1_trial_lrs.jsonl, b1_traces_full.jsonl,
   #   b2_subset.jsonl, b2_subset_composition.json, calibration/}. VERIFY they exist & GREEN; do NOT recompute B1.
 
@@ -31,7 +30,7 @@ Audio for Vox1-O utts: sv wav.scp / lmdb (wespeaker_vox1.lmdb) — load 16k mono
 
 ================================================================================
 ## STEP-0 (single node, before sharding): GPU smoke
-- srun --overlap --jobid=19056893 -n1 bash -lc 'cd .../spkreasoner-sys2 && source env.sh >/dev/null 2>&1 &&
+- srun --overlap --jobid=19056893 -n1 bash -lc 'cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && source env.sh >/dev/null 2>&1 &&
     env PYTHONPATH="$PWD/.deps/asr:$PWD/src" singularity exec "$SIF" python3 scripts/b2_qwen3omni_shard.py --smoke'
 - Smoke = load Qwen3-Omni Thinker (device=cuda) + ONE generate on one (enroll,test) pair + that trial's B1
   evidence -> non-empty forensic text that parses. You MUST get Qwen3-Omni running; do NOT mark `not_run`.
@@ -47,7 +46,7 @@ Audio for Vox1-O utts: sv wav.scp / lmdb (wespeaker_vox1.lmdb) — load 16k mono
     0 ->19056893  1 ->19039807  2 ->19039805  3 ->19039806  4 ->19039574  5 ->19039575
     6 ->19039576  7 ->19039577  8 ->19025128  9 ->19025129 10 ->19025130 11 ->19025131
   Per node:
-    srun --overlap --jobid=<JID> -n1 bash -lc 'cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-sys2 \
+    srun --overlap --jobid=<JID> -n1 bash -lc 'cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner \
       && source env.sh >/dev/null 2>&1 \
       && env PYTHONPATH="$PWD/.deps/asr:$PWD/src" singularity exec "$SIF" \
          python3 scripts/b2_qwen3omni_shard.py --task-id <i> --num-tasks 12'
@@ -73,5 +72,5 @@ Audio for Vox1-O utts: sv wav.scp / lmdb (wespeaker_vox1.lmdb) — load 16k mono
 - GATE: GREEN if Qwen3-Omni ran, faithfulness is high (target >=95%), and demo traces are coherent + contain
   zero perceptual claims.
 
-CONSTRAINTS: NEW code under spkreasoner-sys2/scripts + src/spkreasoner; products under outputs/system2/.
+CONSTRAINTS: NEW code under /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner/scripts + src/spkreasoner; products under outputs/system2/.
 voxprofile + sv/CSL2026 READ-ONLY; reuse B1 outputs read-only. STOP and report on STEP-0 / GATE failure.

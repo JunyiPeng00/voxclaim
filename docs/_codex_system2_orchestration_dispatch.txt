@@ -1,0 +1,98 @@
+You are an autonomous executor on LUMI for the spkreasoner project (Speaker Reasoner / System 2). ICASSP method
+build. Work in the consolidated main tree `/pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner` (branch `system2` is retained only as an archive ref). B1 (deterministic core) and B2 (single
+forensic narration) are DONE and GREEN — do NOT rebuild them. This dispatch builds the AGENTIC ORCHESTRATION LOOP
+and its controlled System 0 / 1 / 2 comparison, which is now IN ICASSP SCOPE (Principal decision 2026-06-05).
+
+WORKTREE:
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner   # consolidated main tree; do ALL work here
+  git status   # confirm branch; read-only inputs by absolute path
+
+================================================================================
+## SCOPE DECISION (locked 2026-06-05 by Principal) — read before designing
+- The orchestration loop (LLM decides which tier to reveal / when to STOP / minimal cross-examine) is the ICASSP
+  System 2, evaluated as a controlled 3-arm comparison. The agentic budget sweep is NO LONGER deferred — build it.
+- VALUE FRAMING = PATH A: interpretability-first. The contribution is the AUDITABLE ADAPTIVE FORENSIC TRACE, not a
+  cost saving. **HARD CONSTRAINT from the B1 table (already on disk): T3-only = 1 tier (cheapest) AND EER 1.165%
+  (lowest); adding T1/T2 raises EER to 1.212%.** Therefore the optimal fixed policy is literally "go straight to
+  T3", and NO orchestrator can beat it on cost-accuracy. This efficiency null is EXPECTED and ON-NARRATIVE: report
+  it honestly and frame it as confirming the verbalizability headline ("the optimal policy is to go straight to the
+  un-nameable residual"). DO NOT engineer, tune, or fabricate an efficiency win. A clean parity/null is a PASS.
+- KEEP the coarse 3 tiers (T1/T2/T3). Do NOT decompose into finer comparators (that was the rejected path B).
+
+## THREE ARMS (same calibrated fusion head + same comparators; only the policy differs)
+- System 0 (deterministic, NO LLM): fixed policies — (a) reveal-all = B1 fusion; (b) T3-only; (c) confidence
+  cascade: reveal cheap->expensive (T1 -> T2 -> T3), after each tier compute fused log-LR over revealed tiers, STOP
+  if |fused log-LR| > tau; sweep tau to trace a cost-accuracy curve.
+- System 1 (Qwen3-Omni, AUDIO OFF): LLM reads ONLY the structured evidence revealed so far + tool menu + budget +
+  current fused strength, and emits the next action. Text orchestration, no audio input.
+- System 2 (Qwen3-Omni, AUDIO ON): same loop, but the LLM also hears enroll+test audio (orchestration context
+  ONLY). Iron law: audio may inform WHICH tier to reveal / when to stop; it must NEVER produce values, the verdict,
+  or perceptual claims.
+- Purpose of the 3 arms: System0 vs System1 isolates "does adaptive orchestration help over fixed?"; System1 vs
+  System2 isolates "does hearing the audio help the orchestrator?". Expected ~parity (encoder-probe shows weak
+  ears); parity is the on-narrative result.
+
+IRON LAW (violating = FAIL): perception -> deterministic comparators (B1, done); decision + calibrated score ->
+calibrated LR fusion head over the REVEALED tiers; the LLM only ORCHESTRATES (reveal/STOP/cross-examine) and
+NARRATES. The LLM never produces attribute values, never the verdict/LR (head does), and makes NO perceptual claims
+about the audio. "Hears, but does not judge with its ears."
+
+================================================================================
+## REUSE (read-only / already built — do NOT recompute)
+- B1 comparators + per-tier calibrated LRs + fusion head + per-trial evidence objects:
+  outputs/system2/{b1_trial_lrs.jsonl, b1_traces_full.jsonl (verification_trace.v2), calibration/, metrics.json}.
+  Each tier's value/LR/exemplar is ALREADY computed per trial — "revealing a tier" = looking it up, not recomputing.
+- Stratified subset: outputs/system2/b2_subset.jsonl (3000; seed 606060; hard same-gender+accent nontargets
+  oversampled). composition in b2_subset_composition.json.
+- Planner action parser (USE IT): src/spkreasoner/system2/planner.py -> parse_planner_actions (reveal/STOP),
+  fixed_policy_for_budget. This is the orchestration scaffold.
+- Qwen3-Omni loader + dual-audio wrapper from B2: scripts/b2_qwen3omni_shard.py (+ its Qwen3Omni subclass). Reuse
+  the SAME env that made B2 GREEN: voxprofile .deps/lalm_eval (NOT spkreasoner .deps/asr), eager attention, model
+  /pfs/lustrep1/scratch/project_465002316/junyi/spktag/voxprofile/models/hf/Qwen/Qwen3-Omni-30B-A3B-Instruct,
+  PyTorch 2.7.1, mirror voxprofile/slurm/07_qwen3_omni_standalone_32shard.sbatch.
+- FOLD IN THE B2 FIX: do NOT let the LLM retype tool values. Template all numbers + exemplar IDs into the trace
+  programmatically; the LLM writes prose around fixed tokens. (B2's only failures were the model corrupting
+  exemplar ids "voxceleb2"->"voiceceleb2"; templating eliminates that class.)
+
+================================================================================
+## BUILD (new code under src/spkreasoner/system2/)
+1. system2/orchestrate.py — the loop. Per trial, revealed={}; budget=3. Each step build the policy prompt
+   {claim, tiers revealed so far with their values/LRs (templated from B1), remaining tool menu, remaining budget,
+   current fused log-LR + verbal strength}. Get one action from the arm's policy (System0: deterministic;
+   System1/2: Qwen3-Omni audio off/on, parsed by planner.parse_planner_actions; temp=0, format-constrained).
+   "reveal compare_T?" -> add that tier's precomputed evidence to revealed. "STOP" or budget exhausted -> fuse
+   revealed tiers with the calibrated head -> verdict + strength. Then ONE final narration call (reuse B2) that
+   writes the forensic INVESTIGATION trace: the path taken (which tiers, in what order, why escalated/stopped), the
+   decisive tier (usually T3), the nearest exemplar, the verbal strength — all from templated tool values.
+   - OPTIONAL minimal cross-examine (only if cheap; do NOT block GREEN on it): when revealed T1/T2 lean same but T3
+     leans different (conflict) the LLM may emit ONE `cross_examine_T3` action = return k=2..5 additional nearest
+     residual exemplars (deterministic; no new perception). Surfaces more evidence into the trace; never changes the
+     head's decision.
+2. Deterministic System 0 (no LLM) over the FULL Vox1-O 37,611: reveal-all, T3-only, and the tau-swept confidence
+   cascade -> cost-accuracy curve points.
+3. Metrics per arm: {EER, Cllr(min/actual), avg tiers revealed, avg tiers-to-confident-correct-decision,
+   T3-escalation rate on hard same-gender/accent nontargets}. Cost-accuracy curve: avg-tiers vs EER, overlaying the
+   deterministic cascade + reveal-all + T3-only + the System1/System2 operating points.
+4. Faithfulness (reuse B2 scorer + numeric-id matching): (a) narrated verdict == head verdict; (b) every cited
+   number/id matches a tool value (numeric speaker-id match, prefix-normalized); (c) NO perceptual/audio claims;
+   PLUS (d) action legality: every revealed tier is a real comparator and the verdict uses ONLY revealed tiers.
+
+## EVAL SCOPE / COMPUTE
+- Deterministic System 0 arms: FULL 37,611 (cheap, for headline EER/Cllr + the cost-accuracy curve).
+- LLM arms (System 1, System 2): seed-fixed hard-focused subset. Default = reuse b2_subset.jsonl (3000); if GPU
+  budget is tight, `--sample` down to ~800 (oversample hard nontargets), report subset EER/Cllr with a note. Shard
+  across nodes like B2 (srun --overlap into running allocations; print per-shard node/rows/faithful).
+
+## REPORT (outputs/system2/, do NOT touch the b1 block of metrics.json)
+- report_orch.md + metrics_orch.json: the System 0/1/2 table (EER/Cllr/avg-tiers/escalation), the cost-accuracy
+  curve data, faithfulness pass rate per LLM arm, and 3-5 HARD adaptive-trace showcases (audio-on System 2: tried
+  named tiers -> inconclusive/conflicting -> escalated to residual -> flagged conflict -> decided on T3 exemplar).
+- STATUS GREEN/YELLOW/RED. GATE: GREEN if the loop runs with the iron law intact (faithfulness high, actions legal),
+  the 3-arm comparison is cleanly reported, and the cost-accuracy result is stated HONESTLY (parity / "optimal =
+  straight to residual" is a PASS, not a failure — frame as confirming verbalizability). RED only if the loop
+  violates the iron law (perceptual claims, LLM-produced values/verdicts), actions are illegal, or the runner won't
+  load the model. STOP and report on any GATE/model failure — do NOT paper over a null by tuning toward a fake win.
+
+DO NOT BUILD (out of ICASSP scope): finer-grained comparators (rejected path B), cross-lingual CN-Celeb, human
+trace eval, orchestrator LoRA-SFT, full calibration study. voxprofile + sv/CSL2026 READ-ONLY; reuse B1/B2 caches
+read-only. When done, print report_orch.md + the branch name (`system2`) for merge-back.
