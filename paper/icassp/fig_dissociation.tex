@@ -1,0 +1,59 @@
+% ============================================================================
+% Fig.2 — E4 perception-dissociation measurement ("hears WHAT, not WHO")
+% Preamble (once):
+%   \usepackage{tikz}
+%   \usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc}
+%   \definecolor{inkblue}{RGB}{30,68,138}
+%   \definecolor{llmred}{RGB}{176,48,48}
+%   \definecolor{okgreen}{RGB}{30,120,70}
+%   \definecolor{ink}{RGB}{45,45,45}
+% \input{fig_dissociation.tex}.
+% ============================================================================
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize, >={Stealth[length=4pt,width=3pt]}, line width=0.5pt,
+  box/.style   ={draw=ink, rounded corners=2pt, align=center, inner sep=3.5pt},
+  app/.style   ={box, draw=inkblue, fill=inkblue!6, text width=46mm, minimum height=9mm},
+  llm/.style   ={box, draw=llmred, dashed, fill=llmred!6, text width=46mm},
+  rat/.style   ={box, fill=black!4, text width=30mm},
+  proc/.style  ={box, text width=33mm, minimum height=7mm},
+  truthA/.style={box, draw=okgreen, fill=okgreen!7, text width=33mm},
+  truthB/.style={box, draw=llmred,  fill=llmred!7,  text width=33mm},
+  res/.style   ={box, draw=ink, line width=0.9pt, fill=yellow!16, text width=80mm},
+  io/.style    ={align=center, font=\sffamily\tiny, text=ink},
+  ar/.style    ={->, draw=ink!75},
+]
+% --- top: apparatus + audio -> LLM -> rationale ---
+\node[app] (app) {\textbf{Reasoner apparatus} (Fig.~\ref{fig:apparatus})\\[1pt]\tiny T1/T2/T3 $\to$ LR fusion $\to$ verdict};
+\node[io, left=10mm of app] (au) {enroll+test\\AUDIO};
+\node[llm, below=9mm of app] (llm) {\textbf{Qwen3-Omni-30B}\\[1pt]\tiny System\,2: AUDIO ON \quad System\,1: AUDIO OFF (control)};
+\node[rat, below=6mm of llm] (rat) {free-text \textbf{RATIONALE}};
+% --- fork into two axes ---
+\node[proc, below left=10mm and 1mm of rat]  (pa) {\textbf{Axis A\,—\,WHAT} (content)\\[-1pt]\tiny parse content claims};
+\node[proc, below right=10mm and 1mm of rat] (pb) {\textbf{Axis B\,—\,WHO} (identity)\\[-1pt]\tiny parse acoustic-identity claims};
+\node[truthA, below=4mm of pa] (ta) {check vs \textbf{Qwen3-ASR} transcripts\\[1pt]\tiny 4{,}708 utts (enroll \& test)\\[-1pt]\tiny $\Rightarrow$ GROUNDED / PARTIAL / HALLUC.\\\tiny ($-$ same-source-video confounds)};
+\node[truthB, below=4mm of pb] (tb) {check vs \textbf{true label} SAME/DIFF\\[1pt]\tiny $+$ iron-law regex\\[-1pt]\tiny $\Rightarrow$ identity-claim rate\\\tiny DIFF asserted ``match'' = confabulated};
+\coordinate (mtb) at ($(ta.south)!0.5!(tb.south)$);
+\node[res, below=7mm of mtb] (out)
+  {\textbf{DISSOCIATION:}\; $P(\text{content grounded}) \gg P(\text{identity correct})$ \;—\; ``hears WHAT, not WHO''\\[2pt]
+   \tiny 37{,}611 trials $\times$ 2 arms $\cdot$ Wilson 95\% CI $\cdot$ by type \{target / hard-NT / other-NT\}
+   $\cdot$ System\,1 (off) $\approx$0 perceptual \emph{vs} System\,2 (on) violates};
+% --- wiring ---
+\draw[ar] (au) |- (llm.west) node[pos=0.75, above, io]{audio (System\,2)};
+\draw[ar] (app.south) -- (llm.north) node[midway, right, io]{evidence};
+\draw[ar] (llm) -- (rat);
+\draw[ar] (rat.south) -| (pa.north);
+\draw[ar] (rat.south) -| (pb.north);
+\draw[ar] (pa) -- (ta);
+\draw[ar] (pb) -- (tb);
+\draw[ar] (ta.south) |- (out.north);
+\draw[ar] (tb.south) |- (out.north);
+\end{tikzpicture}
+\caption{\textbf{Measuring the perception dissociation (E4).} The same audio-on rationale is split into
+two independently grounded axes: content claims are checked against ASR transcripts, identity claims
+against the true SAME/DIFF label. Content is largely \emph{grounded} while identity is largely
+\emph{confabulated} (the model asserts ``match'' on different speakers it never verified); the audio-off
+arm (System\,1) is the clean control. Rates carry Wilson 95\% confidence intervals over all 37{,}611 trials.}
+\label{fig:dissociation}
+\end{figure}

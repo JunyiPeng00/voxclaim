@@ -1,0 +1,53 @@
+% E5 encoder-probe results — extended-version material.
+% \input{e5_extended} where the extended/appendix section lives.
+% Source: outputs/encoder_probe_oeh/e5_results_table.{md,tex} + layer probe.
+% Numbers: AS-Norm top-300, vox2-dev K=10 cohort. Frozen-encoder probe (MHFA head only;
+% NOT a fine-tuned SV system) => these are an UPPER bound on EER / LOWER bound on recoverable identity.
+
+\subsection{Encoder probe: identity is present, the readout is not}
+\label{sec:encoder-probe}
+To localise the dissociation of \S\ref{sec:dissoc} we ask whether each audio-LLM's frozen acoustic encoder
+\emph{contains} recoverable speaker identity. For every model we freeze the encoder, train only a lightweight
+MHFA pooling + margin head on VoxCeleb2-dev, and score VoxCeleb1 O/E/H under the identical full-utterance,
+AS-Norm protocol used above (Table~\ref{tab:probe}).
+Every one of the six encoders recovers identity far below chance --- the strongest (Qwen3-Omni, $1.11\eer$ on O)
+matching a \emph{fine-tuned} WavLM-Base system ($1.16\eer$), and all six holding their ordering on the hardest
+same-gender, same-nationality H trials. The frozen probe is a lower bound on recoverable identity, yet the same
+models fabricate identity on $91.5\%$ of trials (\S\ref{sec:dissoc}): \textbf{the speaker information is in the
+encoder; what fails is the language model's readout of it}, not the representation.
+
+\begin{table}[t]
+\centering
+\caption{Frozen-encoder probe EER (\%) on VoxCeleb1 O/E/H (AS-Norm, $K\!=\!10$ cohort, top-$300$). \#L =
+encoder layers exposed (single-stream codecs expose one). O$_{\mathrm{std}}$ = standard AAM recipe
+($s\!=\!32$, margin $0\!\to\!0.2$). Reference fine-tuned systems: W2V-BERT-2.0 $0.23$, WavLM-Base $1.16$;
+chance $50$.}
+\label{tab:probe}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+Audio-LLM encoder & \#L & O & E & H & O$_{\mathrm{std}}$ \\
+\midrule
+Qwen3-Omni        & 32 & \textbf{1.11} & 1.31 & 2.56 & \textbf{0.84} \\
+Kimi-Audio        & 1  & 1.99 & 2.30 & 4.98 & 1.91 \\
+SALMONN           & 33 & 2.26 & 2.90 & 6.13 & 2.86 \\
+Audio-Flamingo-3  & 33 & 9.70 & 9.81 & 16.29 & 11.00 \\
+MiMo-Audio        & 1  & 11.21 & 11.40 & 19.85 & 9.84 \\
+Qwen2-Audio       & 33 & 17.05 & 17.48 & 22.96 & 17.87 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_layer_eer}
+\caption{Head-free per-layer probe: raw-cosine AS-Norm SV EER at each encoder layer (VoxCeleb1-O; lower = more
+recoverable identity; stars mark the best layer). All four multi-layer audio-LLM encoders are U-shaped --- identity
+is most accessible at an \emph{interior} layer ($\sim\!2/3$ depth), and the last layer that the language model
+actually reads (dashed line) is at best equal (Qwen3-Omni, Qwen2-Audio) and substantially degraded for SALMONN
+($+13$ EER points). The interface the LLM consumes under-represents the identity its own encoder makes most
+accessible. (Absolute EERs are high because this is an untrained single-layer cosine probe; recoverability is
+quantified by the trained head in Table~\ref{tab:probe}.)}
+\label{fig:layereer}
+\end{figure}

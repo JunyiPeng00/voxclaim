@@ -1,0 +1,14 @@
+% Embedding-space visualization of the verbalizability budget (10-speaker version).
+% Rendered by scripts/_embed_viz_10spk.py (container, t-SNE perplexity 30, cosine, seed 606060).
+% Alternatives in figs/: fig_embed_2x2 (adds the by-gender positive-control row), fig_embed (40-speaker).
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{figs/fig_embed_1x2}
+\caption{What the named features see vs.\ what the residual holds: t-SNE of the same $1{,}905$ utterances from
+$10$ VoxCeleb1-O speakers ($5$ male, $5$ female), one colour per speaker. (a) The raw named-feature vectors
+(T1\,$\oplus$\,T2) fragment and intermix the speakers --- they do organise by gender and pitch band, capturing the
+nameable structure, but cannot separate identities. (b) The named-orthogonal residual of the W2V-BERT embedding
+separates the same speakers into compact islands. Identity lives in the part of the voice no named feature
+describes.}
+\label{fig:embed}
+\end{figure}

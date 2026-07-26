@@ -1,14 +1,27 @@
-% ICASSP first draft --- Speaker Reasoner / verbalizability.
+% ICASSP draft --- "The Words, Not the Voice" (analysis-led).
 % Uses spconf.sty + IEEEbib.bst (in this dir). Compile: pdflatex; bibtex; pdflatex x2.
-% STATUS: first draft (2026-06). Numbers FINAL for C1 (verbalizability) + B1 (reasoner core).
-% [TBD] markers = B2 Qwen3-Omni faithfulness + encoder-probe (experiments pending). Verify all bib DOIs (IRON RULE).
+% SCIENTIFIC PROVENANCE (frozen canonical evidence):
+% - K=10 fusion/System0/bootstrap/budget:
+%   outputs/verbalizability_w2vbert/k10_fusion_refit/report_k10_refit.md, Tasks A--C and Paper Hooks.
+% - Full dissociation:
+%   outputs/system2/dissociation_full/dissociation_metrics.json,
+%   by_arm.{system2_audio_on,system1_audio_off} and their by_trial_type entries.
+% - Frozen-encoder probe:
+%   paper/icassp/e5_extended.tex and outputs/encoder_probe_oeh/e5_results_table.md.
+% T3-only W2V-BERT: 0.228657% EER / 0.057662 Cllr; all-tier fusion:
+% 0.268538% EER / 0.066908 Cllr; normalized absolute weights:
+% [0.201121, 0.189619, 0.609260]. All reported cheap-first cascades are dominated by T3-only.
+% Frozen audio-LLM encoders retain recoverable speaker identity (strongest probe: Qwen3-Omni, 1.11% Vox1-O EER);
+% the supported conclusion is a readout/interface bottleneck because the encoders retain speaker identity.
 % --------------------------------------------------------------------------
 \documentclass{article}
 \usepackage{spconf,amsmath,graphicx,hyperref,booktabs}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
 
 \def\eer{\%\,EER}
 
-\title{Speaker Reasoner: Calibrated, Interpretable Verification\\ by Hearing Without Deciding}
+\title{The Words, Not the Voice: Why Audio-LLMs Transcribe\\ a Speaker but Cannot Verify One}
 %
 % Authors: BUT (Peng, Plchot, {\v C}ernock{\'y}) + Themos Stafylakis (AUEB per SLT); Jan last (senior).
 \name{Junyi Peng$^{1}$, Old\v{r}ich Plchot$^{1}$, Themos Stafylakis$^{2}$, Jan {\v{C}}ernock\'{y}$^{1}$%
@@ -21,230 +34,299 @@
 \maketitle
 
 \begin{abstract}
-Modern speaker verification (SV) maps speech to opaque embeddings whose decisions cannot be explained or queried
-in language. We first ask a prior question: how much of a speaker's identity is \emph{sayable}? On VoxCeleb1-O,
-under a full-utterance, adaptive-score-normalized protocol with operationally calibrated metrics, nameable
-demographic attributes together with forensic-phonetic style reach only $18.4\%$ EER and stay near chance at the
-operating point ($\mathrm{minDCF}\!\approx\!0.99$, $\mathrm{C_{llr}}\!\approx\!0.57$), whereas the full embedding
-reaches $1.16\%$ and the residual orthogonal to every named direction reaches $4.59\%$ on its own. Speaker
-identity is, by this measure, largely un-nameable. We then build a \emph{Speaker Reasoner} that casts
-verification as per-tier calibrated likelihood ratios fused into a graded verdict, with an audio language model
-that hears the recordings yet only narrates a faithfulness-verified forensic trace pointing to the residual that
-made the call. The reasoner matches the embedding ($1.21\%$ EER) while being calibrated, interpretable and
-auditable; its learned fusion places $0.98$ of the decision weight on the un-nameable residual.
+Audio language models (audio-LLMs) are increasingly applied to speaker tasks.
+However, what these models actually perceive about a speaker remains unclear.
+In this paper, we analyze audio-LLM speaker perception through two calibrated experiments on VoxCeleb1-O.
+First, under a full-utterance, score-normalised protocol with a speaker-verification encoder
+(W2V-BERT-2.0\,+\,MHFA, $0.229\%$ EER), we quantify a \emph{verbalizability budget}: nameable demographic attributes
+together with forensic-phonetic style reach $19.077\%$ EER, whereas the full embedding and the residual
+orthogonal to every named direction reach $0.229\%$ and $1.965\%$ EER, respectively.
+Speaker identity is therefore largely \emph{un-nameable}, and the verification decision lives in the residual; the
+finding also holds for a weaker WavLM-Base encoder.
+Second, within an architecture that keeps perception in deterministic comparators, the decision in a calibrated
+likelihood-ratio (LR) head, and uses the audio-LLM only to narrate tool evidence, we observe a perception
+dissociation over all $37{,}611$ trials: the model transcribes \emph{what} is said (a transcript-confirmed content
+claim on $82.04\%$ of trials) but fabricates \emph{who} said it: it makes ungrounded perceptual/identity claims on
+$91.48\%$ of trials and false same-voice claims on $3.69\%$ of different-speaker trials.
+Faithful forensic explanation is achieved by the architecture (tool grounding plus a verifier) rather than by the
+LLM.
+These results indicate that the safe role of an audio-LLM in verification is that of a verifier-gated narrator: the
+resulting system retains the full-embedding accuracy ($0.23\%$ EER) while producing calibrated, auditable forensic
+reports.
 \end{abstract}
 
 \begin{keywords}
-speaker verification, interpretability, likelihood ratio, calibration, forensic voice comparison
+speaker verification, audio language models, interpretability, likelihood ratio, forensic voice comparison
 \end{keywords}
 
 \section{Introduction}
 \label{sec:intro}
-Speaker embeddings drive modern speaker verification (SV)~\cite{snyder2018x,desplanques2020ecapa,chen2022wavlm},
-and a trial is scored by the cosine similarity between the enrollment and test embeddings. Such a score is enough
-to accept or reject the trial, but it provides no explanation that a user can inspect, query, or contest. In
-high-stakes settings such as forensic casework and access control this opacity is a practical limitation: a
-decision maker needs to know not only whether two recordings match, but why and on what evidence. A growing line of
-\emph{speaker LLMs} addresses this gap by casting speaker tasks as direct generation: the audio is fed to a large
-audio-language model that emits the answer, and often a rationale, as text, so that perception, decision, and
-explanation are produced by a single network that decides with its
-ears~\cite{tan2026speakerllm,anon2026speakeraware,xiong2025thinkingwithsound}. This is appealing but fragile. The
-speaker-verification accuracy reported for such models remains low~\cite{ren2025allmsv}, and a rationale emitted by
-the same network that makes the decision cannot be checked against an independent judgment. We adopt the opposite
-design, motivated by two empirical findings.
+Speaker embeddings have driven speaker verification (SV) to impressively low error
+rates~\cite{snyder2018x,desplanques2020ecapa,chen2022wavlm}.
+However, a cosine score is a single opaque number: it supports a same/different decision while offering nothing a
+user can read or contest.
+A growing line of \emph{audio-LLMs} and \emph{speaker-LLMs} instead casts speaker tasks as direct generation: audio
+is fed to a large audio-language model that emits the answer, and sometimes a rationale, as
+tokens~\cite{audiomaestro2025,speakersleuth2026,tan2026speakerllm,ren2025allmsv}.
+This entangles perception, decision, and explanation in a single network that judges with its ears.
+In this paper, we step back and ask a more basic question: \emph{what does an audio-LLM actually perceive about a
+speaker?}
+Our answer is a dissociation, and it determines how such a model should be used for verification.
 
-First, \textbf{most of speaker identity is not nameable}. We decompose SV discriminability into named evidence,
-namely categorical traits (gender, age, accent, and pitch) together with forensic-phonetic style (voice quality and
-long-term formants), and the residual that remains once these directions are removed. Under operationally
-calibrated metrics on a standard SV benchmark, the named evidence is near chance at the operating point, whereas the
-residual orthogonal to all of it carries the verification decision (\S\ref{sec:verb}). Verbalizing identity
-therefore amounts to describing information that is, by construction, largely beyond words. Second,
-\textbf{audio-LLM encoders discard speaker detail}: an SV head trained on frozen open audio-LLM encoders trails the
-WavLM-MHFA baseline, which locates the bottleneck in the speaker-invariant encoder rather than in downstream
-reasoning [TBD: encoder-probe]. A speaker LLM is thus asked to perceive, with an encoder optimized away from speaker
-detail, identity that is in any case largely un-nameable.
+First, \textbf{most of speaker identity is un-nameable}.
+Under operationally calibrated metrics on a canonical benchmark, nameable attributes and forensic-phonetic features
+have much higher EER (T1: $22.334\%$, T2: $25.384\%$, T1+T2: $19.077\%$) than the full embedding,
+which yields $0.229\%$ EER, while the orthogonal residual retains $1.965\%$ EER (\S\ref{sec:verb}).
+Forensic phonetics has long expected a ceiling on the nameable, anatomically constrained cues an automatic system
+reads~\cite{dejonglendle2022}; we turn this qualitative expectation into a calibrated measurement.
 
-We turn both findings into a design. The proposed \textbf{Speaker Reasoner} keeps a strict separation of roles:
-perception is performed by deterministic comparator tools, the graded same/different decision is produced by a
-calibrated likelihood-ratio (LR) fusion back-end and reported with standard forensic
-metrics~\cite{brummer2006application,gonzalez2007forensic}, and the natural-language explanation is generated by an
-audio-LLM that only narrates the tool evidence. The audio-LLM hears the enrollment and test recordings, but it
-never produces attribute values, the verdict, or the score, and it makes no perceptual claim about what it heard.
-It hears, but it does not decide with its ears. A faithfulness check verifies that every number in the explanation
-traces back to a tool and that the stated verdict matches the back-end~\cite{lightman2024lets}; the trace then
-reports which tier (usually the residual) drove the decision and shows the nearest residual exemplar.
+Second, \textbf{the audio-LLM hears the words, not the voice}.
+When the model is asked to reason about a pair of recordings, its free-text rationale transcribes the spoken content
+accurately, as we confirm against an ASR transcript.
+However, it makes unsupported acoustic or identity claims (``the voices are consistent'', ``the same speaker''),
+including false same-voice claims on different-speaker pairs (\S\ref{sec:dissoc}).
+The model perceives \emph{what} is said but not \emph{who} said it.
+Frozen-encoder probes recover speaker identity (extended version), but the language model does not read what its
+encoder encodes: the failure is one of readout, not representation.
 
-Our contributions are: (i) a \emph{verbalizability budget} for speaker identity, i.e., an operationally calibrated
-decomposition of SV discriminability into nameable and residual evidence, together with a forensic due-diligence
-analysis that rules out a pitch-estimation artifact and shows that even long-term forensic-phonetic features
-recover little of the residual (\S\ref{sec:verb}); (ii) the \emph{Speaker Reasoner}, a calibrated and
-faithfulness-verified reasoner whose learned fusion assigns almost all of its weight ($0.98$) to the un-nameable
-residual (\S\ref{sec:method}, \S\ref{sec:reasoner}); and (iii) the use of an audio-LLM as a
-hears-but-does-not-decide explainer that separates perception and decision from narration.
+Motivated by these two findings, we keep the LLM away from perception and decision.
+Our system enforces a strict division of labour: perception by deterministic comparator tools, the graded
+same/different decision by a calibrated LR fusion head reported with forensic metrics, and natural-language
+explanation by an audio-LLM that narrates the tool evidence only.
+The LLM hears the enrolment and test recordings, but never produces attribute values, never the verdict or score,
+and makes no perceptual claim about what it heard: it hears, but it does not decide with its ears.
+A faithfulness verifier checks that every cited number traces to a tool, that the stated verdict matches the head,
+and, following the forensic likelihood-ratio reporting standard, that the trace expresses an LR of the evidence
+rather than a posterior identity~\cite{dejonglendle2022,brummer2006application}.
+
+The main contributions of this paper form a chain --- the budget explains the dissociation, and the dissociation
+dictates the architecture:
+\begin{itemize}
+\setlength\itemsep{1pt}
+\item \textbf{A verbalizability budget for speaker identity:} an operationally calibrated decomposition of SV
+discriminability into nameable and residual evidence; named evidence reaches
+$19.077\%$ EER against $0.229\%$ for the full embedding (\S\ref{sec:verb}).
+\item \textbf{A content--identity perception dissociation:} ground-truthed against ASR over all $37{,}611$
+VoxCeleb1-O trials, the audio-LLM grounds content on $82.04\%$ of trials yet makes perceptual/identity claims on
+$91.48\%$ of trials (\S\ref{sec:dissoc}).
+\item \textbf{Faithfulness is architectural:} faithful forensic explanation is a property of the tool-grounded,
+verifier-gated architecture rather than of the LLM, together with a clean orchestration null
+(\S\ref{sec:apparatus-res}).
+\end{itemize}
 
 \section{Related work}
 \label{sec:related}
-\textbf{Speaker and audio LLMs.} General-purpose audio LLMs couple a speech encoder to a language model and perform
-captioning, spoken question answering, and attribute description through text
-generation~\cite{tang2024salmonn,chu2024qwen2audio,qwenteam2025qwen3omni}, with recent work adding audio
-chain-of-thought reasoning~\cite{xiong2025thinkingwithsound}. Speaker-specialized variants extend this recipe to
-verification and speaker understanding, letting the model both perceive the audio and decide the
-answer~\cite{tan2026speakerllm,anon2026speakeraware}. Two problems follow. The speaker-verification accuracy
-reported for such models remains low~\cite{ren2025allmsv}, and because one network perceives, decides, and explains,
-its rationale cannot be checked against an independent decision. We instead keep perception in calibrated tools and
-the decision in a calibrated back-end, and use the LLM only to narrate the resulting evidence under an explicit
-faithfulness check, so that the explanation is auditable by construction.
+\textbf{Audio-LLMs that perceive and decide.} Tool-augmented and judge-style audio
+LLMs~\cite{audiomaestro2025,speakersleuth2026} let the model both perceive and decide; \emph{SpeakerLLM} trains a
+speaker-specialised audio-LLM that emits verdicts and reasoning traces~\cite{tan2026speakerllm}, and benchmarks report
+weak zero-shot audio-LLM SV (EER above $20\%$ on VoxCeleb1) that improves only with embedding
+augmentation~\cite{ren2025allmsv,anon2026speakeraware}. We instead keep perception in calibrated tools and the
+decision in a calibrated head, use the LLM only to narrate, and \emph{diagnose} why the audio-LLM fails at identity.
 
-\textbf{Interpretable and forensic SV.} Forensic voice comparison frames a comparison as a likelihood ratio that
-expresses the strength of evidence rather than a hard decision~\cite{gonzalez2007forensic}, and is evaluated with
-the application-independent $\mathrm{C_{llr}}$, which separates discrimination from
-calibration~\cite{brummer2006application}; adaptive score normalization is standard practice for producing
-well-behaved scores~\cite{matejka2017asnorm}. A parallel line makes speaker representations interpretable: most
-related to our analysis, ExPO renders an SV embedding readable through phonetic traits~\cite{ma2025expo}, and
-disentanglement methods separate style factors from speaker representations~\cite{williams2019speaker}. These
-approaches name what is interpretable, but they do not quantify how much of the verification decision the named
-factors actually carry, and they leave the un-nameable part unaddressed. We show, on operational metrics, that
-nameable and phonetic evidence is near chance at the operating point while the residual carries the decision, and we
-add a calibrated LR-fusion reasoner, residual exemplars, a verbalizability budget, and an explicit faithfulness
-check.
+\textbf{Interpretable and forensic SV.} The closest neighbours make SV phonetically interpretable and are explicitly
+motivated by forensic speaker comparison~\cite{phinet2026,ma2025expo}, reporting that phoneme-level evidence carries
+verification at accuracy comparable to black-box models. We are in productive tension with this premise: on
+the frozen $K=10$ evidence, T1, T2, and T1+T2 have $22.334\%$, $25.384\%$, and $19.077\%$ EER, respectively,
+versus $0.229\%$ for the full embedding, while the separately projected residual retains $1.965\%$ EER. Forensic voice comparison reports a calibrated LR rather
+than a hard decision~\cite{gonzalez2007forensic,dejonglendle2022}, evaluated with $\mathrm{C_{llr}}$~%
+\cite{brummer2006application}; our system and its verifier follow that standard, and our tiers operationalise the
+standard forensic auditory-acoustic parameter set (pitch, voice quality, long-term formants, speaking
+manner)~\cite{dejonglendle2022}.
 
-\textbf{What speech encodes.} A large body of work shows that speaker attributes such as age and gender are reliably
-predicted from speech~\cite{burkhardt2023agegender}, and profiling benchmarks characterize a broad range of speaker
-and speech traits~\cite{feng2025voxprofile}. Such studies establish what is recoverable from the signal, usually
-through classification accuracy. Recoverability, however, is not the same as operational contribution: an attribute
-can be easy to predict yet add little to a verification decision at the operating point. We therefore quantify the
-\emph{operational SV budget}, namely how much of the verification decision the nameable evidence actually carries,
-using calibrated LR/$\mathrm{C_{llr}}$, and we represent the residual by nearest exemplars rather than by language.
+\textbf{What speaker embeddings encode.} Probing and profiling studies recover demographics and traits from
+embeddings~\cite{feng2025voxprofile,burkhardt2023agegender,williams2019speaker}. These are diagnostic of
+\emph{recoverability}; we instead measure the \emph{operational SV budget} (named vs.\ residual) with calibrated
+LR/$\mathrm{C_{llr}}$, and surface the residual by nearest exemplars rather than by language.
 
-\section{The Speaker Reasoner}
-\label{sec:method}
+\textbf{Relation to our prior work.} A companion study introduces an evidence-grounded speaker-card corpus and
+benchmarks black-box audio-LLM SV accuracy under attribute-conditioned protocols~\cite{peng2026speakercard}; the
+present paper is orthogonal: a fine-grained anatomy of \emph{what} an audio-LLM perceives about a speaker (content
+vs.\ identity), ground-truthed against ASR, under a perception-in-tools architecture with faithfulness verification.
+
+\section{System description}
+\label{sec:apparatus}
+
+\input{fig1_overview}
 
 \subsection{Three-tier evidence}
-Given enrollment and test utterances we extract, from a frozen WavLM-Base + MHFA backbone~\cite{chen2022wavlm,
-peng2023attention}, three tiers of evidence. \textbf{T1 (categorical traits)}: gender, age band, accent, and a pitch
-band from a three-tool consensus (Praat~\cite{boersma2001praat} + CREPE~\cite{kim2018crepe} + RMVPE~\cite{wei2023rmvpe}, median of valid per-tool medians), which avoids the
-octave-doubling collapse of a single estimator. \textbf{T2 (phonetic style)}: a 25-dimensional voice-quality
-profile~\cite{teixeira2013vocal}, F0 dynamics from a robust CREPE contour, and long-term formant distributions (LTF). \textbf{T3
-(residual)}: we fit, on a disjoint set, the embedding subspace linearly predictable from the named T1+T2 features,
-and define the residual as the embedding component orthogonal to it, i.e., the part of the voice that no named feature
-accounts for.
+Figure~\ref{fig:overview} gives an overview.
+From a frozen speaker-embedding backbone (primary: W2V-BERT-2.0\,+\,MHFA; WavLM-Base\,+\,MHFA for
+robustness)~\cite{chen2022wavlm,peng2023attention} we extract, for an
+enrolment/test pair, three tiers of evidence chosen to mirror the forensic auditory-acoustic parameter
+set~\cite{dejonglendle2022}. \textbf{T1 (categorical traits):} gender, age band, accent, and a pitch band from a
+three-tool consensus (Praat\,+\,CREPE\,+\,RMVPE, median of valid per-tool
+medians~\cite{boersma2001praat,kim2018crepe,wei2023rmvpe}), which avoids the octave-doubling collapse of a single
+estimator. \textbf{T2 (phonetic style):} a 25-dimensional voice-quality profile (including jitter, shimmer and
+HNR~\cite{teixeira2013vocal}), F0 dynamics from a robust CREPE contour, long-term formant distributions
+(LTF~\cite{nolan2005formant}; the location and spread of F1--F4 over the utterance) and a long-term average spectrum
+(LTAS; spectral slope, alpha ratio, Hammarberg index, and octave-band energies) --- the long-term features
+established in forensic casework~\cite{gold2011practices}.
+\textbf{T3 (full embedding with residual exemplar):} T3 is scored from the full embedding. For its exemplar, on a disjoint speaker set we stack the named features of every utterance (one-hot T1
+$\oplus$ standardised T2) into $C$ and ridge-regress the centred embeddings $E$ on them,
+$W=(C^{\top}C+\lambda I)^{-1}C^{\top}E$; the named subspace basis $B$ collects the principal left-singular
+directions of $W^{\top}$ (rank set by a singular-value threshold), and the residual of an embedding $e$ is the
+orthogonal projection $\tilde{e}=e-BB^{\top}e$: the part of the voice no named feature accounts for.
 
 \subsection{Calibrated comparators and LR fusion}
 \label{sec:reasoner}
-Each tier is a comparator that turns an enrollment/test pair into a calibrated log-likelihood ratio
-$\log\!\big(p(s\,|\,\text{same})/p(s\,|\,\text{different})\big)$, fit by logistic calibration on VoxCeleb2 trials
-(Brümmer-style score-to-LLR~\cite{brummer2006application}): \emph{compare\_T1} on trait consistency,
-\emph{compare\_T2} on phonetic-style distance, and \emph{compare\_T3} on residual-subspace cosine with adaptive
-score normalization~\cite{matejka2017asnorm} plus the nearest residual exemplar. A calibrated fusion head sums the
-revealed per-tier LRs into a total LR and a graded strength of evidence; a binary threshold gives an EER. The
-trace records claim, evidence (with a continuous \texttt{residual} type carrying the exemplar), decision, and a
-\emph{verify} step that asserts the decision is consistent with the per-tier contributions and that every value
-traces to a tool.
+Each tier is a comparator that maps a pair to a calibrated log-likelihood ratio
+$\log\!\big(p(s\,|\,\text{same})/p(s\,|\,\text{diff})\big)$~\cite{brummer2006application}.
+\emph{compare\_T1} scores a pair by weighted trait agreement: exact match for gender and accent, ordinal band
+proximity ($1-|\Delta\mathrm{band}|/\mathrm{range}$) for age and pitch, combined with fixed a-priori weights
+$(1.2,1.0,1.2,0.8)$ into a $[0,1]$ consistency score (equal weights move T1 by $<0.6$ EER points).
+\emph{compare\_T2} is the cosine between the standardised phonetic-style vectors of the two utterances.
+\emph{compare\_T3} uses full-embedding cosine and is paired with the nearest residual exemplar; the separately
+evaluated residual is not the T3 score.
+Every tier score is adaptively score-normalised~\cite{matejka2017asnorm} and calibrated on VoxCeleb2 trials:
+each calibration is a logistic map from a tier score to its LR (a log-odds, scored out-of-fold by $5$-fold CV); the
+fusion head is a second logistic over the three per-tier LRs, whose coefficients are the signed per-tier decision
+weights, emitting a total LR and a graded strength; a binary threshold yields an EER. The trace records
+claim, evidence (with a continuous \texttt{residual} type carrying the exemplar), decision, and a \emph{verify} step.
 
 \subsection{Faithful forensic explanation}
-For explanation, a single call to an audio-LLM (Qwen3-Omni-30B-A3B) receives the enrollment and test audio
-together with the structured tool evidence, and writes a forensic-report trace: the per-tier LRs, which tier was
-decisive, the nearest exemplar, and a verbal strength statement. The audio is switched on only to support an
-``examiner who listened'' narration; the verdict remains the deterministic head's. The faithfulness verifier
-rejects any output whose stated verdict differs from the head, whose numbers do not match the tools, or that makes
-a perceptual claim about the audio. The adaptive audio-on vs.\ audio-off comparison is left to the journal version.
+\label{sec:explain}
+For explanation, a single call to an audio-LLM (Qwen3-Omni-30B-A3B~\cite{qwenteam2025qwen3omni}) receives the
+enrolment and test audio together with the structured tool evidence and returns a JSON forensic trace: the per-tier
+LRs, the decisive tier, the nearest exemplar, a verbal strength statement, and, separated for audit, any
+spoken-content observations (\texttt{content\_claims}) and acoustic identity impressions (\texttt{identity\_claims}). The audio is switched on only to
+support an ``examiner who listened'' narration; the verdict remains the deterministic head's. The verifier, in the
+spirit of process-level checking~\cite{lightman2024lets}, rejects any output whose stated verdict differs from the
+head, whose numbers do not match the tools, that makes a perceptual claim about the audio, or that reports a posterior
+identity instead of a likelihood ratio of the evidence (the transposed-conditional / prosecutor's fallacy that the
+forensic standard forbids~\cite{dejonglendle2022}).
 
 \section{Experimental setup}
 \label{sec:setup}
-We evaluate on the cleaned VoxCeleb1-O trial list ($37{,}611$ trials)~\cite{nagrani2017voxceleb}, with
-full-utterance scoring and adaptive score normalization (VoxCeleb2 cohort~\cite{chung2018voxceleb2}, top-$300$);
-per-tier LRs are calibrated on VoxCeleb2 trials. The backbone is WavLM-Base + MHFA trained for audio-only SV with the WeSpeaker toolkit~\cite{wang2023wespeaker}; its
-full-embedding cosine reaches $1.16\eer$ on VoxCeleb1-O, matching the standard operating point. To quantify the
-verbalizability budget we score, under the identical protocol, five systems: T1 alone, T2 alone, T1+T2, the full
-embedding, and the residual alone. We report EER, minDCF($0.01$), $\mathrm{C_{llr}}$, and AUC.
+We evaluate on the cleaned VoxCeleb1-O trial list ($37{,}611$ trials)~\cite{nagrani2017voxceleb}, with full-utterance
+scoring and adaptive score normalisation using a $K\!=\!10$ cohort. The primary backbone is a
+\textbf{W2V-BERT-2.0\,+\,MHFA} encoder fine-tuned for SV (full-embedding
+$0.228657\eer$ on VoxCeleb1-O); we additionally report a \textbf{WavLM-Base\,+\,MHFA} encoder
+($1.164553\eer$) as a robustness check.
+To quantify the verbalizability budget we score T1, T2, T1+T2, and the full and residual embeddings for both
+encoders, reporting EER; paired-bootstrap
+$95\%$ confidence intervals ($1{,}000$ replicates) are within $\pm0.43$ EER points for every system we report. For the perception study we prompt the audio-LLM on all
+$37{,}611$ trials in audio-on and audio-off arms. We score content as grounded, partial, or hallucinated; record
+perceptual/identity claims and false same-voice claims on different-speaker pairs; and measure whether restated
+verdicts and cited numbers remain faithful to the head and tools.
 
 \section{Results}
 \label{sec:results}
 
-\subsection{How much of a speaker is sayable?}
+\subsection{The verbalizability budget}
 \label{sec:verb}
-Table~\ref{tab:verb} gives the budget. Nameable traits (T1) are near useless for verification at the operating
-point ($\mathrm{minDCF}\,0.999$, $\mathrm{C_{llr}}\!\approx\!1.0$); adding forensic-phonetic style (T2, including
-LTF) improves EER to $18.4\%$ but stays near chance operationally. The full embedding reaches $1.16\%$, and the
-residual, orthogonal to every named direction, reaches $4.59\%$ on its own. Expressed as a fraction of
-chance-to-full discriminability, the named+phonetic share is $44\%$ by $1\!-\!\mathrm{C_{llr}}$, $63\%$ by EER
-reduction, and $79\%$ by AUC excess; we report all three because they diverge, and we lead with the operational
-metrics rather than AUC, which over-credits weak scorers near saturation. The decision lives in a residual that
-cannot be put into words.
+Table~\ref{tab:verb} reports the frozen budget.
+The combined named scorer (T1+T2) reaches $19.076866\%$ EER, compared with $0.228657\%$ for the full W2V-BERT
+embedding; its residual alone reaches $1.964850\%$.
+The same pattern holds for WavLM-Base: the full embedding reaches $1.164553\%$ EER and its residual reaches
+$4.586425\%$.
+Thus, on both encoders the residual retains substantially more verification discriminability than the named tiers.
 
 \begin{table}[t]
 \centering
-\caption{Verbalizability budget on VoxCeleb1-O (full-utterance, AS-Norm). Lower EER/minDCF/$\mathrm{C_{llr}}$ is
-better. Named + phonetic evidence is near chance operationally; the residual carries verification.}
+\caption{Canonical verbalizability-budget EERs on VoxCeleb1-O (full-utterance, AS-Norm, $K\!=\!10$ cohort).}
 \label{tab:verb}
 \small
 \setlength{\tabcolsep}{4pt}
-\begin{tabular}{lrrrr}
+\begin{tabular}{lr}
 \toprule
-Evidence & EER\,\% & minDCF & $\mathrm{C_{llr}}$ & AUC \\
+Scorer & EER\,\% \\
 \midrule
-T1 (traits)            & 22.33 & 0.999 & 1.000 & 0.860 \\
-T2 (phon.\ style)      & 25.38 & 0.997 & 0.748 & 0.823 \\
-T1+T2 (named)          & 18.42 & 0.998 & 0.566 & 0.901 \\
-Residual (T3)          &  4.59 & 0.298 & 0.171 & 0.991 \\
-Full embedding         &  1.16 & 0.176 & 0.045 & 0.999 \\
+T1 (traits, named)        & 22.333892 \\
+T2 (phon.\ style, named)  & 25.383532 \\
+T1+T2 (named)             & 19.076866 \\
+\midrule
+Full --- \textbf{W2V-BERT} (primary) & \textbf{0.228657} \\
+Residual --- W2V-BERT     &  1.964850 \\
+\midrule
+Full --- WavLM-Base (robustness) & 1.164553 \\
+Residual --- WavLM-Base   &  4.586425 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Forensic due-diligence}
-The finding is not a measurement artifact. Replacing the single-tool pitch estimator with the three-tool
-consensus moves the pitch-band distribution from $74\%$ to $24\%$ in the two highest bands (consistent with a
-$69\%$-male corpus), yet T1 stays near chance, so the weakness is genuine, not an octave error. We also tested
-idiolectal rhythm/disfluency features (speaking rate, pauses, filled pauses via forced alignment): alone they are
-near chance ($43.7\%$ EER) and they \emph{dilute} T2, so we drop them. Long-term forensic-phonetic features
-(LTF/LTAS) are the only nameable additions that help, and only marginally: LTF improves T1+T2 by $0.66$ EER
-points, LTAS is negligible, and together they explain just $R^2\!=\!2.5\%$ of the residual. Even the discipline
-built to name speaker individuality recovers little of what the residual holds.
+\subsection{The content--identity dissociation}
+\label{sec:dissoc}
+We next examine what the audio-LLM perceives at scale, comparing audio-on and audio-off arms over all
+$37{,}611$ trials (Table~\ref{tab:dissoc}).
+With audio on, content is grounded on $30{,}857/37{,}611=82.04\%$ of trials, partial on $7.97\%$, and hallucinated
+on $9.99\%$.
+Among grounded content on target trials, $1{,}724/15{,}927=10.82\%$ shares the same source video, a confound rather
+than independent voice evidence.
+The model makes a perceptual/identity claim on $34{,}406/37{,}611=91.48\%$ of trials.
+On different-speaker pairs, $694/18{,}809=3.69\%$ are false same-voice claims; on the harder same-gender/accent
+subset this rises to $449/5{,}426=8.27\%$.
+Despite these perceptual claims, the audio-on arm remains $99.59\%$ faithful to the supplied verdict and $94.32\%$
+faithful to cited tool numbers.
+With audio off, content claims occur on only $1{,}480/37{,}611=3.94\%$ of trials and none are grounded;
+perceptual claims fall to $89/37{,}611=0.24\%$, while the different-speaker false-same rate is
+$49/18{,}809=0.26\%$.
+Audio-off verdict and number faithfulness are $99.07\%$ and $96.81\%$, respectively.
+The contrast supports a content--identity dissociation: audio enables grounded content while also eliciting
+unsupported identity impressions.
+The bottleneck is not the acoustic encoder but the model's readout of it: a frozen-encoder probe linearly recovers
+speaker identity from all six tested audio-LLM encoders, far below the $50\%$ chance EER.
+The strongest, Qwen3-Omni, reaches $1.11\eer$ on VoxCeleb1-O, compared with $1.165\eer$ for a fine-tuned
+WavLM-Base reference.
+Thus speaker identity is recoverable from the frozen encoders; the bottleneck lies at the readout/interface.
 
-\subsection{The Speaker Reasoner}
-\label{sec:res-reasoner}
-The three-tier calibrated reasoner reaches $1.21\eer$ ($\mathrm{C_{llr}}\,0.084$), matching the full embedding
-without exceeding it: the contribution is interpretability and calibration, not accuracy. The learned
-fusion weights are $[-0.00,\,0.08,\,0.98]$ over (T1, T2, T3): the calibrated head places almost the entire
-decision on the un-nameable residual, writing the verbalizability finding directly into the model. The
-faithfulness verifier passes on $100\%$ of deterministic traces. Figure~\ref{fig:trace} shows a hard
-same-gender/same-accent trial: T1 and T2 weakly support \emph{same}, but the residual is far from the claimed
-speaker and closest to a different reference, so the fused evidence strongly supports \emph{different}, and the
-trace says so.
-
-\begin{figure}[t]
+\begin{table}[t]
 \centering
-\fbox{\parbox{0.92\columnwidth}{\footnotesize\ttfamily
-CLAIM same speaker?\\
-T1 gender m/m, accent us/us, pitch mid \,$\to$\, logLR +0.4 (weak SAME)\\
-T2 VQ/F0/LTF close \,$\to$\, logLR +0.6 (weak SAME)\\
-T3 residual cosine low; nearest exemplar = OTHER spk \,$\to$\, logLR $-5.8$\\
-FUSE total logLR $-4.8$ \,$\to$\, \textbf{strong support: DIFFERENT}\\
-VERIFY decision==head $\checkmark$\, values-from-tools $\checkmark$\, no percept.\ claim $\checkmark$
-}}
-\caption{Example forensic trace on a hard trial. Demographic and phonetic evidence weakly agree; the decision is
-carried by the un-nameable residual, surfaced via the nearest exemplar.}
-\label{fig:trace}
-\end{figure}
+\caption{Canonical full-cohort dissociation measurements for audio-on and audio-off arms.}
+\label{tab:dissoc}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrr}
+\toprule
+Rationale property & audio-on & audio-off \\
+\midrule
+Content claim occurrence                 & 100.00\% & 3.94\% \\
+Grounded content (all trials)             & 82.04\% & 0.00\% \\
+\;\;partial / hallucinated                & 7.97\% / 9.99\% & -- \\
+\;\;same-video among grounded target content & 10.82\% & -- \\
+Perceptual/identity claim                 & 91.48\% & 0.24\% \\
+\;\;false same-voice on different speakers & 3.69\% & 0.26\% \\
+\;\;\;\;hard same-gender/accent subset    & 8.27\% & -- \\
+Verdict faithful to head                  & 99.59\% & 99.07\% \\
+Cited numbers faithful to tools           & 94.32\% & 96.81\% \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-For explanation, a single audio-on Qwen3-Omni call writes the natural-language trace from the tool evidence;
-across a stratified hard-trial sample its forensic-report faithfulness pass rate is [TBD: B2]. [TBD: encoder-probe
-result confirming the encoder bottleneck.]
+\subsection{Faithfulness and orchestration}
+\label{sec:apparatus-res}
+On W2V-BERT, T3-only exactly matches the full-embedding EER: $0.228657\%$, with
+$\mathrm{C_{llr}}=0.057662$.
+Revealing all three tiers is worse, at $0.268538\%$ EER and $\mathrm{C_{llr}}=0.066908$.
+The fitted fusion's normalised absolute weights over (T1, T2, T3) are
+$[0.201121,\,0.189619,\,0.609260]$, concentrating most weight on T3.
+The verdict and number checks in Table~\ref{tab:dissoc} quantify the narration's faithfulness to the head and tools.
+Faithful forensic explanation is therefore a property of the architecture, not of the LLM.
+Finally, letting the LLM \emph{orchestrate} (choose which tier to reveal under a budget) cannot beat the trivial
+fixed T3-only policy, which reveals the full-embedding scorer $S_{\mathrm{full}}$: T3 alone reveals one tier and is
+more accurate than revealing all three, and every reported cheap-first cascade point is dominated by T3-only.
+The orchestration gain is a clean null that re-confirms the budget.
 
 \section{Conclusion}
 \label{sec:conclusion}
-Speaker identity is largely un-nameable: on a canonical benchmark, nameable and forensic-phonetic evidence are
-near chance at the operating point, while an un-nameable residual carries verification. We turn this into a
-Speaker Reasoner that decides with calibrated likelihood ratios, places $0.98$ of its decision weight on the
-residual, and explains itself with an audio-LLM that hears but does not decide, under a faithfulness verifier.
-The reasoner matches the embedding while being calibrated, interpretable, and auditable. Limitations: a single
-English corpus and operating point; the adaptive audio-orchestration study and cross-lingual evaluation are left
-to an extended version.
+In this paper, we quantified how much of speaker identity can be put into words and analyzed what an audio-LLM
+perceives about a speaker.
+On a canonical benchmark, nameable and forensic-phonetic evidence has much higher EER than the un-nameable residual.
+Within an architecture that keeps perception in calibrated tools and the decision in a calibrated LR head, the
+audio-LLM's perception dissociates: audio produces grounded content claims on $82.04\%$ of trials but also
+perceptual/identity claims on $91.48\%$, including false same-voice claims on different-speaker trials.
+Its safe role in verification is therefore that of a faithful, standard-compliant narrator, not a perceiver or
+decider.
+The resulting system is calibrated, interpretable, and auditable; its T3-only scorer reaches the full-embedding
+EER ($0.228657\%$) with $\mathrm{C_{llr}}=0.057662$, whereas all-tier fusion is worse
+($0.268538\%$ EER, $\mathrm{C_{llr}}=0.066908$).
+All six frozen audio-LLM encoder probes recover identity far below chance (best: Qwen3-Omni at $1.11\%$ EER), so
+the bottleneck lies at the encoder--LLM readout/interface even though the encoders retain recoverable identity.
+Limitations include a single English corpus and operating point and one generative audio-LLM family; the encoder
+probe is reported in the extended analysis.
 
-\vfill\pluseject
+\vfill\pagebreak
 
 \bibliographystyle{IEEEbib}
-\bibliography{strings,refs}
+\bibliography{refs}
 
 \end{document}

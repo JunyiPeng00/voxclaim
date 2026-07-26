@@ -56,12 +56,29 @@
   journal={IEEE Transactions on Audio, Speech, and Language Processing}, volume={15}, number={7}, pages={2104--2115}, year={2007},
   doi={10.1109/TASL.2007.902747}}
 
+% de Jong-Lendle 2022 — DOI _9/_99 conflict unresolved; pre-task _99 retained pending authoritative verification.
+@incollection{dejonglendle2022,
+  title={Speaker Identification},
+  author={de Jong-Lendle, Gea},
+  booktitle={Language as Evidence: Doing Forensic Linguistics},
+  editor={Guill{\'e}n-Nieto, Victoria and Stein, Dieter},
+  publisher={Palgrave Macmillan}, pages={257--304}, year={2022},
+  doi={10.1007/978-3-030-84330-4_99}}
+
 %==== Interpretable / disentangled / profiling SV (from SLT bib) ====
 @article{ma2025expo,
   title={{ExPO}: Explainable Phonetic Trait-Oriented Network for Speaker Verification},
   author={Ma, Yi and Wang, Shuai and Liu, Tianchi and Li, Haizhou},
   journal={IEEE Signal Processing Letters}, volume={32}, pages={731--735}, year={2025},
   doi={10.1109/LSP.2025.3530850}}
+
+% PhiNet (arXiv 2604.01590, IEEE TASLP 2026) — VERIFIED 2026-06-07 (was WRONGLY purged as "fabricated"; it is real,
+% same authors as ExPO). CLOSEST NEIGHBOR: phonetic-interpretable SV explicitly motivated by forensic speaker comparison.
+@article{phinet2026,
+  title={{PhiNet}: Speaker Verification with Phonetic Interpretability},
+  author={Ma, Yi and Wang, Shuai and Liu, Tianchi and Li, Haizhou},
+  journal={IEEE Transactions on Audio, Speech, and Language Processing}, year={2026},
+  note={arXiv:2604.01590}}
 
 @inproceedings{williams2019speaker,
   title={Disentangling Style Factors from Speaker Representations},
@@ -86,11 +103,23 @@
 
 @article{tan2026speakerllm,
   title={{SpeakerLLM}: A Speaker-Specialized Audio-{LLM} for Speaker Understanding and Verification Reasoning},
-  author={Anonymous}, journal={arXiv preprint arXiv:2605.15044}, year={2026}}
+  author={Nam, KiHyun and Heo, Jungwoo and Bae, Siu and Yu, Ha-Jin and Chung, Joon Son},
+  journal={arXiv preprint arXiv:2605.15044}, year={2026}}
 
 @article{anon2026speakeraware,
   title={Speaker Verification with Speech-Aware {LLMs}: Evaluation and Augmentation},
-  author={Anonymous}, journal={arXiv preprint arXiv:2603.10827}, year={2026}}
+  author={Thebaud, Thomas and Wang, Yuzhe and Moro-Velazquez, Laureano and Villalba, Jesus and Dehak, Najim},
+  journal={arXiv preprint arXiv:2603.10827}, year={2026}}
+
+@article{audiomaestro2025,
+  title={{Audio-Maestro}: Enhancing Large Audio-Language Models with Tool-Augmented Reasoning},
+  author={Lee, Kuan-Yi and Lin, Tsung-En and Lee, Hung-Yi},
+  journal={arXiv preprint arXiv:2510.11454}, year={2025}}
+
+@article{speakersleuth2026,
+  title={{SpeakerSleuth}: Can Large Audio-Language Models Judge Speaker Consistency across Multi-turn Dialogues?},
+  author={Lee, Jonggeun and Pyo, Junseong and Seo, Gyuhyeon and Jo, Yohan},
+  journal={arXiv preprint arXiv:2601.04029}, year={2026}}
 
 @article{xiong2025thinkingwithsound,
   title={Thinking with Sound: Audio Chain-of-Thought Enables Multimodal Reasoning in Large Audio-Language Models},
@@ -135,3 +164,23 @@
   title={Vocal Acoustic Analysis -- Jitter, Shimmer and {HNR} Parameters},
   author={Teixeira, Jo{\~a}o Paulo and Oliveira, Carla and Lopes, Carla},
   journal={Procedia Technology}, volume={9}, pages={1112--1122}, year={2013}}
+
+% SpeakerCard-1M (companion corpus/benchmark study) — VERIFIED on arXiv 2026-06-10: exact title/authors from abs page.
+@article{peng2026speakercard,
+  title={{SpeakerCard-1M}: An Evidence-Grounded Speaker Card Corpus for In-the-Wild Speaker Verification},
+  author={Peng, Junyi and Plchot, Old{\v{r}}ich and Song, Xiao and Chong, Dading and Fan, Lichun and Su, Hang and Stafylakis, Themos and Li, Junjie and Lee, Kong Aik and Wang, Shuai and Luan, Jian and {\v{C}}ernock{\'y}, Jan},
+  journal={arXiv preprint arXiv:2606.03283}, year={2026}}
+
+% LTF landmark — VERIFIED 2026-06-10 (IJSLL 12(2):143-173, doi 10.1558/sll.2005.12.2.143).
+@article{nolan2005formant,
+  title={A Case for Formant Analysis in Forensic Speaker Identification},
+  author={Nolan, Francis and Grigoras, Catalin},
+  journal={International Journal of Speech, Language and the Law}, volume={12}, number={2}, pages={143--173},
+  year={2005}, doi={10.1558/sll.2005.12.2.143}}
+
+% Forensic practice survey incl. LTF/LTAS usage — VERIFIED 2026-06-10 (IJSLL 18(2):293-307, doi 10.1558/ijsll.v18i2.293).
+@article{gold2011practices,
+  title={International Practices in Forensic Speaker Comparison},
+  author={Gold, Erica and French, Peter},
+  journal={International Journal of Speech, Language and the Law}, volume={18}, number={2}, pages={293--307},
+  year={2011}, doi={10.1558/ijsll.v18i2.293}}

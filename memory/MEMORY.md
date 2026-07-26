@@ -28,8 +28,8 @@
 
 ## paper/ 文献定位(2026-06-05)
 - `paper/related_work_positioning.md`:ICASSP "Speaker Reasoner" 贡献定位 + 7 领域 landmark + 3 最近邻区分 + reviewer 堵点(web-verified URLs,起草核 DOI)。
-- ⚠ 最近邻威胁:**ExPO(ma2025expo, IEEE SPL 2025, phonetic-interpretable SV)** 最贴脸,需 cite+精确划界(待读) · Residual-Info-in-Speaker-Embeddings(2302.02742) · Audio-Maestro/SpeakerSleuth(LALM 自感知自定案,我们感知归工具)。
-- ⚠⚠ **引用整改(2026-06-05)**:原"PhiNet(arXiv 2604.01590)"是**虚构幻觉 id**,已全仓清除(related_work/草稿/memory),换真实 ExPO。**一条已证虚构→其余 arXiv id/DOI(Audio-Maestro 2510.11454/SpeakerSleuth 2601.04029/探针系)起草时一律 IRON RULE 重核,勿信。**
+- ⚠ 最近邻:**PhiNet(phinet2026, arXiv 2604.01590, IEEE TASLP 2026)** 最贴脸(forensic-motivated 音素可解释,与我们 productive tension) · **ExPO(ma2025expo, SPL 2025, 同组)** · **SpeakerLLM(2605.15044, 训 audio-LLM 做 SV-reasoning+trace)** · Audio-Maestro/SpeakerSleuth/speech-aware-LLM SV(2603.10827, LALM 自感知自定案,我们感知归工具)。
+- ✅ **引用全核(2026-06-07 WebSearch/WebFetch)**:⚠ PhiNet 2026-06-05 被**误判虚构、其实是真的**,已恢复为最贴脸近邻(教训:宣布虚构前先 WebFetch)。ExPO/ren2025allmsv/Audio-Maestro/SpeakerSleuth/SpeakerLLM/speech-aware-LLM-SV/Qwen3-Omni/Vox-Profile/de Jong-Lendle 全真实;refs.bib 两条 author=Anonymous 已填真作者。⚠ **refs.bib↔speaker_reasoner.tex cite key 大面积 desync,改写时 reconcile。**
 - 新颖净判:①首次"可言说性=操作性校准的验证预算分解"(非泄漏探针/属性可恢复性) ②首次 forensic LR+音频LLM编排(感知归工具)+可验证 trace+残差范例 合成 SV 推理器。诚实卖点:不超 dual-encoder,贡献在可解释+校准+可验证。
 
 ## 设计要点（详见 voxprofile 的 project-speaker-reasoner.md）

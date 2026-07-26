@@ -1,0 +1,58 @@
+% ============================================================================
+% Fig.1 — Perception-in-tools Speaker Reasoner apparatus (the iron law)
+% Preamble (once):
+%   \usepackage{tikz}
+%   \usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc}
+%   \definecolor{inkblue}{RGB}{30,68,138}
+%   \definecolor{llmred}{RGB}{176,48,48}
+%   \definecolor{ink}{RGB}{45,45,45}
+% \input{fig_apparatus.tex}.  If too wide for one column, switch figure->figure*.
+% ============================================================================
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize, >={Stealth[length=4pt,width=3pt]}, line width=0.5pt,
+  box/.style  ={draw=ink, rounded corners=2pt, align=center, inner sep=3.5pt},
+  tool/.style ={box, draw=inkblue, fill=inkblue!6,  text width=25mm, minimum height=7mm},
+  fuse/.style ={box, draw=inkblue, line width=0.9pt, fill=inkblue!13, text width=20mm, minimum height=12mm},
+  verd/.style ={box, fill=black!4, text width=17mm, minimum height=12mm},
+  llm/.style  ={box, draw=llmred, dashed, fill=llmred!6, text width=40mm},
+  io/.style   ={align=center, inner sep=1pt, text=ink},
+  ar/.style   ={->, draw=ink!75},
+]
+% --- inputs ---
+\node[io] (enr) {enroll wav};
+\node[io, below=1mm of enr] (tst) {test wav};
+\coordinate (bus) at ($(enr.east)!0.5!(tst.east)+(4mm,0)$);
+% --- comparators (deterministic tools) ---
+\node[tool, right=15mm of enr] (t1) {\textbf{T1} traits\\[-1pt]\tiny accent\,$\cdot$\,age\,$\cdot$\,gender\,$\cdot$\,pitch};
+\node[tool, below=2mm of t1]   (t2) {\textbf{T2} phonetics\\[-1pt]\tiny VQ$_{25}$ $+$ F0 dynamics};
+\node[tool, below=2mm of t2]   (t3) {\textbf{T3} residual\\[-1pt]\tiny full\,emb $-$ named (W2V-BERT, all-utts)};
+% --- fusion + verdict ---
+\node[fuse, right=9mm of t2] (lr) {Calibrated\\ LR fusion\\[1pt]\tiny $w\!\approx\![.30,.29,\textbf{.95}]$};
+\node[verd, right=7mm of lr] (vd) {\textbf{Verdict}\\[1pt]\tiny accept\,/\,reject\\\tiny log-LR\\\tiny decisive tier ($\approx$T3)};
+% --- LLM narrator ---
+\node[llm, below=11mm of lr, xshift=13mm] (llm)
+  {\textbf{Qwen3-Omni-30B}\,—\,narrator (audio ON)\\[1pt]\tiny narrate tool evidence only:
+   \emph{no values $\cdot$ no verdict $\cdot$ no perceptual claims}};
+% --- wiring ---
+\draw[draw=ink!75] (enr.east) -- (bus); \draw[draw=ink!75] (tst.east) -- (bus);
+\draw[ar] (bus) -- (t1.west); \draw[ar] (bus) -- (t2.west); \draw[ar] (bus) -- (t3.west);
+\draw[ar] (t1.east) -| (lr.north);
+\draw[ar] (t2.east) -- (lr.west);
+\draw[ar] (t3.east) -| (lr.south);
+\draw[ar] (lr.east) -- (vd.west);
+\draw[ar] (vd.south) |- (llm.east) node[pos=0.72, above, font=\sffamily\tiny, text=ink]{evidence object};
+% --- band ---
+\begin{scope}[on background layer]
+  \node[draw=inkblue!25, fill=inkblue!4, rounded corners, fit=(t1)(t3)(lr)(vd), inner sep=2.6mm,
+        label={[inkblue,font=\sffamily\tiny]above:\textsc{deterministic apparatus — perception lives in the tools}}] {};
+\end{scope}
+\end{tikzpicture}
+\caption{\textbf{Perception-in-tools Speaker Reasoner (the iron law).} Three deterministic
+comparators—T1 nameable traits, T2 phonetics, and the un-nameable T3 residual—feed a calibrated
+likelihood-ratio fusion head whose weight concentrates on the residual ($\approx$T3). The audio-LLM
+is a \emph{narrator}: it restates the tools' evidence and is forbidden to produce values, the verdict,
+or perceptual claims.}
+\label{fig:apparatus}
+\end{figure}

@@ -1,0 +1,62 @@
+% ============================================================================
+% SIMPLIFIED overview figure (v1) — system + both findings in ONE column-width
+% TikZ panel. Numbers are K=10-cohort consistent with the 2026-06-10 tex.
+%
+% Preamble (add once in speaker_reasoner.tex):
+%   \usepackage{tikz}
+%   \usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+% Use:  \input{fig_overview_simple.tex}
+% Replaces BOTH fig_apparatus.tex and the \fbox trace if page budget is tight;
+% keep the \fbox trial-13 trace as Fig.2 if space allows.
+% ============================================================================
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize, >={Stealth[length=3.5pt,width=3pt]}, line width=0.5pt,
+  node distance=2mm,
+  box/.style ={draw, rounded corners=1.5pt, align=center, inner sep=2.5pt},
+  tool/.style={box, draw=blue!60!black, fill=blue!4, text width=21mm, minimum height=6.5mm},
+  head/.style={box, draw=blue!60!black, line width=0.8pt, fill=blue!10, text width=15mm, minimum height=10mm},
+  llm/.style ={box, draw=red!60!black, dashed, fill=red!4, text width=46mm},
+  gate/.style={box, draw=black!70, fill=black!4, text width=13mm},
+  lab/.style ={align=center, inner sep=1pt},
+]
+% ---------- inputs ----------
+\node[lab] (au) {enrol\,/\,test\\audio};
+% ---------- tools ----------
+\node[tool, right=5mm of au, yshift=8.5mm]  (t1) {\textbf{T1} named traits \hfill {\tiny 22\,\%}};
+\node[tool, right=5mm of au]                 (t2) {\textbf{T2} phonetic style \hfill {\tiny T1{+}T2 19.1\,\%}};
+\node[tool, right=5mm of au, yshift=-8.5mm] (t3) {\textbf{T3} residual \hfill {\tiny\bfseries 0.23\,\%}};
+% ---------- fusion + verdict ----------
+\node[head, right=4.5mm of t2] (lr) {calibrated\\LR fusion\\[-1pt]{\tiny $w_{T3}\!\approx\!1$}};
+\node[lab, right=4mm of lr, text width=12mm] (vd) {\textbf{verdict}\\{\tiny accept/reject\\log-LR}};
+% ---------- LLM narrator + verifier ----------
+\node[llm, below=5.5mm of t2.south west, anchor=north west, xshift=-2mm] (llm)
+ {\textbf{audio-LLM narrator} (hears, never decides)\\[1pt]
+  {\tiny WHAT (content): \textcolor{green!45!black}{\textbf{82\,\% grounded}}\,$\cdot$\,
+        WHO (identity): \textcolor{red!70!black}{\textbf{91.5\,\% fabricated}}}};
+\node[gate, right=3.5mm of llm] (vf) {\textbf{verify}\\{\tiny verdict$=$head\\no percepts\\LR not posterior}};
+% ---------- wiring ----------
+\draw[->] (au.east) -- (t1.west);
+\draw[->] (au.east) -- (t2.west);
+\draw[->] (au.east) -- (t3.west);
+\draw[->] (t1.east) -| (lr.north);
+\draw[->] (t2.east) -- (lr.west);
+\draw[->] (t3.east) -| (lr.south);
+\draw[->] (lr.east) -- (vd.west);
+\draw[->, red!60!black, dashed] (au.south) |- (llm.west);
+\draw[->] (vd.south) |- ([yshift=2mm]vf.east) -- (vf.east);
+\draw[->] (llm.east) -- (vf.west);
+% ---------- background band over the deterministic part ----------
+\begin{scope}[on background layer]
+\node[draw=blue!30, fill=blue!2, rounded corners, inner sep=1.8mm, fit=(t1)(t3)(lr)(vd),
+      label={[blue!60!black,font=\sffamily\tiny]north west:deterministic: perception $+$ decision}] {};
+\end{scope}
+\end{tikzpicture}
+\caption{System overview and the two findings ($K\!=\!10$ cohort). Deterministic comparators score three evidence
+tiers; the calibrated LR head decides, and its weight concentrates on the un-nameable residual T3, which alone
+reaches the full-embedding EER ($0.23\%$ vs.\ $19.1\%$ for all named evidence). The audio-LLM only narrates the tool
+evidence behind a verifier; given the audio, its own perception dissociates: content claims are ASR-grounded
+($82\%$) while identity claims are fabricated ($91.5\%$).}
+\label{fig:overview}
+\end{figure}
