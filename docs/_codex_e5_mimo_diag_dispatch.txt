@@ -1,0 +1,72 @@
+You are an autonomous executor on LUMI for spkreasoner. DECISIVE DIAGNOSTIC for the E5 encoder-probe: determine
+whether `train_online` (the head-training framework) is BROKEN, or whether the earlier "no learning" results are a
+real property of speaker-poor encoders. Run TWO arms on the mimo_audio encoder, then STOP and report. Do NOT launch
+the 6-encoder retrain. Products under spkreasoner; voxprofile / sv / project_465002055 READ-ONLY.
+
+================================================================================
+## WHY mimo (and why this is decisive)
+The mimo_audio adapter extracts the MiMo-Audio-Tokenizer ENCODER, PRE-QUANTIZATION continuous features
+(adapter_note "mimo_audio_tokenizer_encoder_pre_quantization"). A neural audio CODEC encoder must preserve acoustic
+detail (timbre/F0) to reconstruct the voice, so it SHOULD carry strong, recoverable speaker identity -- unlike
+salmonn's Whisper+BEATs (ASR/event-optimized, speaker-invariant). So mimo is the right positive-control backbone:
+- If a head CANNOT even be trained on mimo's speaker-rich features => almost certainly a `train_online` framework bug.
+- If it CAN => the framework works, and the salmonn null was real (Whisper discards speaker).
+
+Context: prior E5 runs never learned (loss stuck at/above chance ln(5994)=8.70). It is config-independent (SGD &
+AdamW, LR 0.005-0.2, single- and multi-GPU all fail the same), so any fault is in the shared forward/feature/head
+path, not DDP/optimizer/LR. We disambiguate "framework bug" from "speaker-poor features" here.
+
+## ARM A -- OVERFIT / framework test (single GPU, tiny problem, must collapse if framework works)
+Memorizing a few speakers needs only DISTINCT per-utterance embeddings (NOT speaker-meaningful features), so if this
+fails, the framework is broken.
+- single process: WORLD_SIZE=1, RANK=0, LOCAL_RANK=0, ROCR_VISIBLE_DEVICES=<one gpu>.
+- `train_score.py train-online --encoder mimo_audio --out-dir ${REPO}/outputs/encoder_probe_mimo_check/mimo_overfit50
+   --device cuda:0 --distributed-backend gloo --optimizer adamw --learning-rate 1e-3 --final-lr 1e-3 --weight-decay 1e-4
+   --scale-ratio 1 --warm-up-epoch 1 --aam-scale 16 --aam-margin 0 --initial-margin 0 --num-avg 1
+   --max-train-speakers 50 --max-train-utterances-per-speaker 20 --aug-prob 0
+   --batch-size 32 --speakers-per-batch 8 --utterances-per-speaker 4 --random-chunk-samples 48000
+   --epoch-iter-override 60 --epochs 40 --no-resume --log-every 5 --save-every 0`
+- EXPECT: train loss drops well below ln(50)=3.91 toward ~0 within a few hundred steps. (50 classes, ~1000 utts.)
+
+## ARM B -- REAL signal test (full 8-GPU, full data, does mimo's encoder yield a learnable SV head)
+- 8-GPU manual-DDP launch exactly like scripts/encoder_probe_retrain_node.sh train_body (WORLD_SIZE=8, ranks 0-7,
+  gloo, average_gradients), one node.
+- per-rank: `train_score.py train-online --encoder mimo_audio --out-dir ${REPO}/outputs/encoder_probe_mimo_check/mimo_full
+   --device cuda:0 --distributed-backend gloo --optimizer adamw --learning-rate 5e-4 --final-lr 5e-4 --weight-decay 1e-4
+   --scale-ratio 1 --warm-up-epoch 1 --aam-scale 16 --aam-margin 0 --initial-margin 0 --num-avg 1
+   --batch-size 64 --speakers-per-batch 16 --utterances-per-speaker 4 --random-chunk-samples 48000 --aug-prob 0.6
+   --epochs 2 --no-resume --log-every 25 --save-every 500`  (NO --epoch-iter-override => full epoch_iter; margin OFF
+   to isolate learning; scale 16 = gentler than the recipe's 32, testing the "scale too steep" hypothesis.)
+- EXPECT (if mimo encoder carries recoverable speaker id): loss drops clearly below 8.70 within ~1 epoch and trends down.
+
+Run Arm A and Arm B on SEPARATE nodes/jobs so they don't contend. Isolated out-dirs (above); do NOT write into
+outputs/encoder_probe_retrain/runs/. sbatch: `-p standard-g --account=project_465002316 --nodes=1
+--gres=gpu:mi250:8 --time=06:00:00` each (Arm A uses 1 GPU of its node; fine).
+
+## ENV (same as scripts/encoder_probe_retrain_node.sh; do NOT change torch version)
+- module load LUMI; module load PyTorch/2.6.0-rocm-6.2.4-python-3.12-singularity-20250404; inside
+  `singularity shell "$SIF"`; PYTHON_BIN=/user-software/venv/pytorch/bin/python;
+  PYTHONPATH=${REPO}/src:/scratch/project_465002316/junyi/spktag/voxprofile/.deps/lalm_eval; per-job-local
+  AITER/TRITON/TORCHINDUCTOR/MIOPEN caches. REPO=/scratch/project_465002316/junyi/spkreasoner. You may reuse/extend
+  encoder_probe_retrain_node.sh's env knobs (it already has OPTIMIZER/FINAL_LR/AAM_MARGIN/etc. if you added them;
+  if not, inline the flags) -- but KEEP existing defaults intact.
+
+## AFTER LAUNCH (do NOT block for hours)
+- Confirm both arms start training (train_online_log.jsonl rows appear, no traceback, margin logs 0.000, optimizer=adamw,
+  aam_scale 16). Wait until Arm A has ~300-500 steps and Arm B ~300-600 steps, then write
+  `outputs/encoder_probe_mimo_check/status.md` with: job IDs/nodes, first ~8 (step,loss,lr) per arm, and the trend.
+  Then STOP. Claude will monitor the rest. Do NOT launch the 6-encoder retrain, do NOT score.
+
+## VERDICT (state the decision rule in status.md)
+- Arm A loss -> ~0 (well below 3.91): FRAMEWORK WORKS -> the earlier salmonn/qwen3 nulls were not a memorization bug.
+- Arm A stuck near/above ln(50)=3.91: FRAMEWORK BUG -> the head cannot even memorize 50 speakers from a codec encoder
+  => audit the feature->MHFA-pool->arc-head->label path; all prior E5 EER are invalid.
+- Arm B loss < 8.70 trending down: mimo's encoder carries recoverable speaker identity AND the framework learns the
+  real task (scale 16 + AdamW). Arm B flat/up while Arm A collapses: framework OK but full 5994-way needs more
+  epochs / different scale / or the signal is weak -- report, do not over-claim.
+- STOP and report immediately if an arm fails to start (model load / env / plumbing).
+
+SCOPE GUARD: mimo diagnostic only. Do NOT touch E4 (done), outputs/encoder_probe_retrain/runs, WavLM, the named
+cohort, or the reasoner. Do NOT launch the 6-encoder retrain. voxprofile + sv + project_465002055 READ-ONLY.
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_e5_mimo_diag_dispatch.txt

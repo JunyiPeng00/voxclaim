@@ -1,0 +1,51 @@
+You are an autonomous executor on LUMI for spkreasoner. Produce the RIGOROUS, HEAD-FREE per-layer identity
+measurement for the E5 encoder probe: per-layer raw-cosine AS-Norm SV EER vs encoder depth, for the 4 MULTI-layer
+audio-LLM encoders. This replaces the MHFA-weight view (which conflates head preference with information content)
+with a direct, defensible per-layer EER curve. EMBED + SCORE only, NO training. voxprofile/sv/project_465002055
+READ-ONLY. REPO=/scratch/project_465002316/junyi/spkreasoner.
+
+================================================================================
+## GOAL
+For each encoder in {qwen3_omni (32 layers), qwen2_audio (33), audio_flamingo_3 (33), salmonn (33)}:
+- For EACH layer L of the frozen encoder, build an utterance embedding = MEAN-POOL over frames of that layer's
+  hidden states (NO trained head, NO MHFA — just frozen features, mean-pooled, L2-normalized).
+- Score VoxCeleb1-O (37,611 trials) at layer L: cosine + AS-Norm (top-300) against a VoxCeleb2 cohort built at
+  the SAME layer L (per-speaker mean of K=10 utts/speaker, same speakers as the existing K=10 cohort).
+- => an EER(L) curve over depth. This directly measures where speaker identity is most linearly accessible,
+  independent of any learned pooling.
+
+## HOW (reuse existing infra)
+- The adapters already return per-utt hidden states [layers, frames, dim] (see encode_batch_items /
+  adapters.py). Add a per-layer embedding path: for each utt, mean-pool frames -> [layers, dim] (fp16), store.
+  This is the SAME forward used by embed-online; just keep all layers' frame-means instead of running the head.
+- Reuse the existing K=10 cohort utterance list and the vox1-O trial list / LMDB already used by the O scoring.
+- Memory: trial utts [4708, n_layers, dim] (~1 GB) and per-speaker cohort means [5994, n_layers, dim] (~1 GB)
+  fit; accumulate cohort speaker means incrementally per layer to stay safe.
+- Scoring per layer reuses scoring.py asnorm_scores_for_trials + metric_block (top_n=300). Loop layers, emit EER.
+- 8-GPU shard the embedding (forward-only, cheap); aug OFF, full-utterance (or the same fixed eval segmenting the
+  O scoring already uses — match the existing O eval exactly so the BEST layer is comparable in spirit to Table O).
+
+## OUTPUT (outputs/encoder_probe_perlayer/)
+- per_layer_eer/<encoder>.json: list of {layer_index, eer_percent, cllr, auc} for all layers.
+- per_layer_summary.md: for each encoder, best layer (min EER) + its depth fraction, EER at the LAST layer
+  (the LLM-interface layer), and EER at the best layer; plus a one-line shape description.
+- (Claude will plot EER-vs-depth from the json.)
+
+## ENV (same as scripts/encoder_probe_retrain_node.sh; do NOT change torch version)
+module load LUMI; module load PyTorch/2.6.0-rocm-6.2.4-python-3.12-singularity-20250404; inside `singularity shell "$SIF"`;
+PYTHON_BIN=/user-software/venv/pytorch/bin/python; PYTHONPATH=${REPO}/src:/scratch/project_465002316/junyi/spktag/voxprofile/.deps/lalm_eval;
+per-job-local AITER/TRITON/TORCHINDUCTOR/MIOPEN caches; ROCR_VISIBLE_DEVICES to select GPUs. One sbatch per encoder
+(--gres=gpu:mi250:8 --time 08:00:00), 4 encoders in parallel.
+
+## GATE
+- GREEN if each of the 4 encoders yields a full EER(L) curve over all layers, with a sane O sanity (the BEST single
+  raw-cosine layer EER should be in a plausible range — raw single-layer cosine is expected to be WORSE than the
+  trained-MHFA O EER in Table~\ref{tab:probe}; we care about the SHAPE/best-layer, not matching the head EER).
+  Report per_layer_summary.md. STOP and report. Do NOT train, do NOT touch heads / E4 / retrain outputs.
+- STOP and report if hidden-state shape differs from [layers,frames,dim] for any adapter, or OOM (then reduce the
+  per-shard utt batch; mean-pool keeps memory low so OOM is unlikely).
+
+SCOPE GUARD: head-free per-layer raw-cosine EER on the 4 multi-layer encoders' VoxCeleb1-O only. No training.
+voxprofile + sv + project_465002055 READ-ONLY.
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_e5_perlayer_probe_dispatch.txt

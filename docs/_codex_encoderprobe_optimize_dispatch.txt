@@ -8,8 +8,7 @@ do NOT modify outputs/encoder_probe_optimized/ or the running jobs.
 
 WORKTREE (isolate from the live run + the main tree):
   cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner
-  git worktree add ../spkreasoner-encopt -b encoder-probe-opt 2>/dev/null || (cd ../spkreasoner-encopt && git checkout encoder-probe-opt)
-  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner-encopt
+  cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner
   # edit + test HERE. Merge back only after correctness+speed verified.
 
 NODES for testing (srun --overlap into one; 8 GPUs/node = full 8-rank test on a single node):

@@ -518,6 +518,128 @@ class Qwen3OmniAdapter(BaseAdapter):
             adapter_note="qwen3_omni_audio_tower_per_layer_hooks",
         )
 
+    def encode_batch(
+        self,
+        waveforms: list[torch.Tensor],
+        sample_rates: list[int],
+        *,
+        to_cpu: bool = True,
+    ) -> list[EncoderOutput]:
+        # OPT#1: the Qwen3-Omni audio tower natively consumes a PACKED varlen batch
+        # (flattened valid mel frames + per-item feature_lens) and processes items as
+        # independent blocks via cu_seqlens (block-diagonal attention; conv + positional
+        # embeddings are chunk-local and respect item boundaries). So a batch is ONE
+        # forward over all items' valid frames, split per item by the encoder's OUTPUT
+        # lengths. Set ENCODER_PROBE_FORCE_SERIAL_ENCODE=1 to fall back to the serial path.
+        if os.environ.get("ENCODER_PROBE_FORCE_SERIAL_ENCODE") == "1":
+            return super().encode_batch(waveforms, sample_rates, to_cpu=to_cpu)
+        from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+            _get_feat_extract_output_lengths,
+        )
+
+        wavs = [
+            mono_resample(waveform, sample_rate, self.target_sample_rate).cpu().numpy()
+            for waveform, sample_rate in zip(waveforms, sample_rates)
+        ]
+        inputs = dict(
+            self.processor(
+                text=[""] * len(wavs),
+                audio=wavs,
+                sampling_rate=self.target_sample_rate,
+                return_tensors="pt",
+                padding=True,
+            )
+        )
+        if "input_features" not in inputs:
+            raise RuntimeError(f"Qwen3 processor did not return input_features; keys={list(inputs)}")
+        features = inputs["input_features"]
+        if features.ndim == 2:
+            features = features.unsqueeze(0)
+        mask = inputs.get("feature_attention_mask", inputs.get("attention_mask"))
+        if mask is None:
+            feature_lens = torch.full((features.shape[0],), int(features.shape[-1]), dtype=torch.long)
+            # [B, n_mels, T] -> [n_mels, B, T] -> [n_mels, B*T] (item-major packing)
+            tower_input = features.permute(1, 0, 2).reshape(int(features.shape[1]), -1)
+        else:
+            bool_mask = mask.bool()
+            feature_lens = bool_mask.sum(dim=1).to(dtype=torch.long)
+            # pack valid frames item-major: [B, n_mels, T] -> [B, T, n_mels] -> [Σlen, n_mels] -> [n_mels, Σlen]
+            tower_input = features.permute(0, 2, 1)[bool_mask].permute(1, 0)
+        dtype = next(self.encoder.parameters()).dtype
+        tower_input = tower_input.to(device=self.device, dtype=dtype)
+        feature_lens = feature_lens.to(device=self.device)
+        out_lens = _get_feat_extract_output_lengths(feature_lens).to(device="cpu", dtype=torch.long).tolist()
+        total = int(sum(out_lens))
+        # The single-utterance forward attends over each utterance's frames split into the
+        # encoder's internal `cu_seqlens` windows (window_aftercnn-sized chunks). cu_seqlens
+        # is computed identically per item whether the item is encoded alone or packed in a
+        # batch, and its windows never cross item boundaries. So a block-diagonal additive
+        # mask built from the *actual* cu_seqlens reproduces, per item, exactly what the
+        # serial path does — both the intra-item windowing and the cross-item blocking.
+        # We read cu_seqlens from the encoder layer's own positional arg (so we never have
+        # to re-derive window_aftercnn) and inject the mask into every layer via a pre-hook.
+        mask_state: dict[str, torch.Tensor] = {}
+
+        def _inject_mask(_module, args, kwargs):
+            if "mask" not in mask_state:
+                cu = args[1].detach().to(device="cpu", dtype=torch.long).tolist()
+                built = torch.full((total, total), float("-inf"), device=self.device, dtype=dtype)
+                for window_idx in range(len(cu) - 1):
+                    start, end = int(cu[window_idx]), int(cu[window_idx + 1])
+                    if end > start:
+                        built[start:end, start:end] = 0.0
+                mask_state["mask"] = built.unsqueeze(0).unsqueeze(0)  # [1, 1, S, S]
+            kwargs["attention_mask"] = mask_state["mask"]
+            return args, kwargs
+
+        captured: list[torch.Tensor] = []
+        handles = []
+        for layer in self.encoder.layers:
+            handles.append(layer.register_forward_pre_hook(_inject_mask, with_kwargs=True))
+            handles.append(
+                layer.register_forward_hook(
+                    lambda _module, _args, output: captured.append(maybe_cpu(output[0], to_cpu))
+                )
+            )
+        # Force the mem-efficient SDPA backend: it supports our additive block-diagonal
+        # mask AND accumulates softmax in fp32 (like the no-mask flash path the serial
+        # encode() uses). The MATH fallback would accumulate in bf16 and diverge badly on
+        # longer (multi-frame) utterances. Fall back gracefully if it is unavailable.
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        try:
+            with torch.inference_mode(), sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+                _output = self.encoder(tower_input, feature_lens=feature_lens)
+        except RuntimeError:
+            with torch.inference_mode():
+                _output = self.encoder(tower_input, feature_lens=feature_lens)
+        finally:
+            for handle in handles:
+                handle.remove()
+        if not captured:
+            raise RuntimeError("Qwen3 audio_tower hooks captured no layer states")
+        if total != int(captured[0].shape[0]):
+            raise RuntimeError(
+                "Qwen3 batched output-length mismatch: "
+                f"sum(out_lens)={total} != encoder_output_frames={int(captured[0].shape[0])}"
+            )
+        per_layer_splits = [torch.split(layer_out, out_lens, dim=0) for layer_out in captured]
+        num_layers = len(captured)
+        results: list[EncoderOutput] = []
+        for index in range(len(out_lens)):
+            sequence = torch.stack(
+                [per_layer_splits[layer_idx][index] for layer_idx in range(num_layers)], dim=0
+            ).to(torch.float16)
+            results.append(
+                EncoderOutput(
+                    sequence=sequence,
+                    layer_names=[f"layer_{idx}" for idx in range(sequence.shape[0])],
+                    sample_rate=self.target_sample_rate,
+                    adapter_note="qwen3_omni_audio_tower_per_layer_hooks_batched",
+                )
+            )
+        return results
+
 
 class MiMoAudioAdapter(BaseAdapter):
     def __init__(self, spec: ModelSpec, voxprofile_root: Path, device: str = "cuda:0") -> None:
@@ -622,28 +744,23 @@ class KimiAudioAdapter(BaseAdapter):
 class SalmonnAdapter(BaseAdapter):
     def __init__(self, spec: ModelSpec, voxprofile_root: Path, device: str = "cuda:0") -> None:
         super().__init__(spec, voxprofile_root, device=device)
-        external_repo = resolve_optional_path(spec.external_repo, voxprofile_root)
-        if external_repo is None:
-            raise RuntimeError("SALMONN adapter requires external_repo")
         extra = spec.extra or {}
         for key in ("whisper_path", "beats_path", "vicuna_path"):
             if key not in extra:
                 raise RuntimeError(f"SALMONN adapter missing {key}")
-        from benchmark.eval.audio_flamingo_forced_choice import SalmonnGenerator
+        whisper_path = resolve_optional_path(str(extra["whisper_path"]), voxprofile_root)
+        if whisper_path is None:
+            raise RuntimeError("SALMONN adapter missing whisper_path")
+        from transformers import WhisperFeatureExtractor, WhisperModel
 
-        self.generator = SalmonnGenerator(
-            repo_path=external_repo,
-            ckpt_path=self.model_path,
-            whisper_path=resolve_optional_path(str(extra["whisper_path"]), voxprofile_root),
-            beats_path=resolve_optional_path(str(extra["beats_path"]), voxprofile_root),
-            vicuna_path=resolve_optional_path(str(extra["vicuna_path"]), voxprofile_root),
-            device=device,
-            lora_alpha=int(extra.get("lora_alpha", 32)),
-            low_resource=bool(extra.get("low_resource", False)),
-        )
-        self.model = self.generator.model
-        self.encoder = self.model.speech_encoder
-        self.feature_extractor = self.model.feature_extractor
+        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
+        self.feature_extractor = WhisperFeatureExtractor.from_pretrained(str(whisper_path))
+        self.encoder = WhisperModel.from_pretrained(str(whisper_path)).encoder
+        self.encoder.to(self.device)
+        self.encoder.eval()
+        for parameter in self.encoder.parameters():
+            parameter.requires_grad_(False)
+        self.model = SimpleNamespace(speech_encoder=self.encoder, feature_extractor=self.feature_extractor)
         self._target_sample_rate = int(getattr(self.feature_extractor, "sampling_rate", 16000))
 
     @property
@@ -660,7 +777,7 @@ class SalmonnAdapter(BaseAdapter):
             features = torch.nn.functional.pad(features, (0, required - current))
         elif current > required:
             features = features[..., :required].contiguous()
-        features = features.to(self.generator.device)
+        features = features.to(self.device)
         dtype = next(self.encoder.parameters()).dtype
         features = features.to(dtype=dtype)
         with torch.inference_mode():

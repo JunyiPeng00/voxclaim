@@ -1,0 +1,84 @@
+You are an autonomous executor on LUMI for spkreasoner. The first E5 LR sweep (job 19118577) showed the proven
+WeSpeaker "SGD 0.1" recipe does NOT transfer to FROZEN audio-LLM features: every tested point DIVERGED (loss
+climbed 10->20-30, never dropped below chance ln(5994)=8.70) even at effective LR ~0.016-0.032, and the climb
+happened while margin was still 0 (pure scale-32 arc-softmax instability, not a margin effect). Now run a SECOND
+sweep that (1) adds an AdamW option and compares SGD-vs-AdamW in parallel, and (2) fixes the first sweep's design
+flaws. STOP after the sweep + report. Do NOT launch the full 6-encoder retrain. Products under spkreasoner;
+voxprofile / sv / project_465002055 are READ-ONLY.
+
+================================================================================
+## STEP 1 — add an `--optimizer` knob to train-online (small code change)
+In src/spkreasoner/encoder_probe/train_score.py:
+- Add to the `train-online` subparser: `--optimizer` choices=("sgd","adamw") default="sgd"; and
+  `--adam-betas` default "0.9,0.999" (parsed to a 2-tuple). Keep existing --momentum/--nesterov/--weight-decay.
+- In `train_online`, where the optimizer is currently hardcoded `torch.optim.SGD(...)` (~L867), branch on
+  args.optimizer: sgd => unchanged SGD(lr, momentum, nesterov, weight_decay); adamw =>
+  torch.optim.AdamW(head.parameters(), lr=float(args.learning_rate), betas=<parsed>, weight_decay=float(args.weight_decay)).
+  The WeSpeaker ExponentialDecrease scheduler drives param_group['lr'] for BOTH optimizers (it just overwrites lr),
+  so no scheduler change is needed. Record optimizer name + betas in train_config and the checkpoint hyperparameters.
+- Sanity: `train-online --help` parses, and a 1-2 step dry run with --optimizer adamw constructs AdamW (no train needed).
+- Do NOT touch the `train` (offline train_phase2) path.
+
+## STEP 2 — the combined A+B sweep (fix the prior flaws)
+Design fixes vs sweep-1:
+- CONSTANT LR (remove the short-run decay-compression confound): pass `--learning-rate X --final-lr X` so the
+  scheduler holds ~X after warmup (ExponentialDecrease with initial==final => decay factor 1). `--scale-ratio 1`,
+  `--warm-up-epoch 1` (150-step ramp 0->X then flat X).
+- MARGIN OFF for the probe (isolate the LR signal; sweep-1's climb was masked by margin): `--aam-margin 0
+  --initial-margin 0` => pure scale-32 softmax. The question we answer is ONLY "at LR X does loss drop below 8.70
+  and stay stable". (Margin goes back ON in the real retrain once LR is fixed.)
+- ONE point per GPU (sweep-1 packed 6 heavy procs on 1 node => qwen3 only reached 240/300 in 2h). Use TWO sbatch
+  jobs, ONE PER ENCODER NODE (qwen3_omni node, salmonn node), each --nodes=1 --gres=gpu:mi250:8 --time=02:00:00,
+  running its 5 points on GPUs 0-4 (one process per GPU, WORLD_SIZE=1). This removes contention; ~300 steps each.
+
+Grid (per encoder, 5 points):
+- SGD:   initial_lr in {0.005, 0.01, 0.02}   (weight_decay 1e-7)
+- AdamW: initial_lr in {5e-4, 1e-3}          (weight_decay 1e-4)
+=> qwen3_omni: 5 points on GPU0-4 ; salmonn: 5 points on GPU0-4. 10 points total.
+
+Per-point command (single process, WORLD_SIZE=1, RANK=0, LOCAL_RANK=0,
+`env -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES=<gpu>`):
+    "${PYTHON_BIN}" -m spkreasoner.encoder_probe.train_score train-online \
+      --encoder <enc> \
+      --out-dir ${REPO}/outputs/encoder_probe_lr_sweep2/<enc>_<opt>_lr<lr> \
+      --device cuda:0 --distributed-backend gloo \
+      --batch-size <bs> --speakers-per-batch <spb> --utterances-per-speaker 4 \
+      --epochs 2 --epoch-iter-override 150 \
+      --optimizer <opt> --learning-rate <lr> --final-lr <lr> --scale-ratio 1 --warm-up-epoch 1 \
+      --weight-decay <wd> --aam-margin 0 --initial-margin 0 --num-avg 1 \
+      --random-chunk-samples 48000 --aug-prob 0.6 \
+      --no-resume --log-every 5 --save-every 0
+  (bs,spb): qwen3_omni=(96,24); salmonn=(40,10). wd: sgd=1e-7, adamw=1e-4.
+Each point isolated in its own --out-dir; NOTHING touches outputs/encoder_probe_retrain/runs/.
+
+## ENV (same as sweep-1 / encoder_probe_retrain_node.sh; do NOT change torch version here)
+- module load LUMI; module load PyTorch/2.6.0-rocm-6.2.4-python-3.12-singularity-20250404; run inside
+  `singularity shell "$SIF"`; PYTHON_BIN=/user-software/venv/pytorch/bin/python;
+  PYTHONPATH=${REPO}/src:/scratch/project_465002316/junyi/spktag/voxprofile/.deps/lalm_eval. Per-job-local
+  AITER/TRITON/TORCHINDUCTOR/MIOPEN caches (mirror encoder_probe_retrain_node.sh) to avoid races across GPUs.
+- REPO=/scratch/project_465002316/junyi/spkreasoner.
+
+## WHAT TO MEASURE / READ
+- For each (encoder, optimizer, lr) parse runs/<enc>/train_online_log.jsonl: loss@50, loss@150, loss@300, min_loss,
+  and the loss SLOPE (is it dropping or climbing?). HEALTHY = loss drops clearly below 8.70 within ~150 steps and
+  stays there (no climb), margin is 0 throughout so any drop is real learning.
+- Recommend, per optimizer, the LR with the fastest STABLE drop below 8.70; then compare SGD-best vs AdamW-best
+  across BOTH encoders. State whether SGD can learn at all at these LRs, or whether AdamW is required. If qwen3_omni
+  and salmonn disagree on the best optimizer/LR, report per-encoder (the launcher already has LEARNING_RATE env, and
+  now an --optimizer knob, for per-encoder configs).
+
+## OUTPUT (outputs/encoder_probe_lr_sweep2/)
+- sweep2_report.md: table {encoder x optimizer x lr -> loss@50/150/300, min_loss, dropped_below_8.70?, climb?} +
+  a clear RECOMMENDATION (optimizer + initial_lr, single or per-encoder) + 2-3 sentences of reasoning, explicitly
+  comparing SGD vs AdamW. Keep each point's train_online_log.jsonl under its out-dir.
+
+## GATE
+- GREEN if all 10 points ran and the report cleanly identifies a stable, learning optimizer+LR (or proves none of
+  this grid works and says what to try next, e.g. lower SGD or different AdamW LR). STOP and report. Do NOT scancel
+  anything, do NOT launch the full 6-encoder retrain, do NOT delete outputs/encoder_probe_retrain/runs/. If a point
+  fails to start (model load / env / the new --optimizer code), STOP and report the traceback.
+
+SCOPE GUARD: code knob + LR/optimizer sweep only. Do NOT touch E4 (array 19101233), outputs/encoder_probe_retrain/runs,
+WavLM, the named cohort, or the reasoner. voxprofile + sv + project_465002055 are READ-ONLY.
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_e5_lr_sweep2_dispatch.txt

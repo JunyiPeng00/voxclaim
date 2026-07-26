@@ -7,6 +7,14 @@ from typing import Any
 from .common import DEFAULT_STAGE6_CONFIG, add_voxprofile_to_path, resolve_voxprofile_root
 
 
+DEFAULT_VOX1_TRIAL_DIR = Path("/scratch/project_465002316/junyi/sv/wespeaker_hubert/examples/voxceleb/v4/data/vox1/trials")
+VOX1_TRIAL_KEYS = {
+    "vox1o": ("voxceleb_o_trials_path", "vox1_O_cleaned.kaldi"),
+    "vox1e": ("voxceleb_e_trials_path", "vox1_E_cleaned.kaldi"),
+    "vox1h": ("voxceleb_h_trials_path", "vox1_H_cleaned.kaldi"),
+}
+
+
 def load_stage6(config_path: Path | None = None, voxprofile_root: Path | None = None) -> tuple[Any, Any]:
     root = resolve_voxprofile_root(voxprofile_root)
     add_voxprofile_to_path(root)
@@ -21,12 +29,36 @@ def load_stage6(config_path: Path | None = None, voxprofile_root: Path | None = 
         cfg.triplets_val_path,
         cfg.triplets_test_path,
     )
+    ensure_vox1_trial_paths(cfg)
     return cfg, indexes
 
 
 def resolve_trial_path(config: Any, value: Any) -> Path:
     path = Path(str(value))
     return path if path.is_absolute() else (config.repo_root / path).resolve()
+
+
+def ensure_vox1_trial_paths(config: Any) -> None:
+    sv_trials = getattr(config, "sv_trials", None)
+    if sv_trials is None:
+        return
+    for key, filename in VOX1_TRIAL_KEYS.values():
+        sv_trials.setdefault(key, str(DEFAULT_VOX1_TRIAL_DIR / filename))
+
+
+def configured_vox1_trial_path(config: Any, trial_set: str) -> Path:
+    if trial_set not in VOX1_TRIAL_KEYS:
+        raise ValueError(f"Unsupported VoxCeleb1 trial set={trial_set!r}")
+    key, filename = VOX1_TRIAL_KEYS[trial_set]
+    value = getattr(config, "sv_trials", {}).get(key)
+    if value:
+        path = resolve_trial_path(config, value)
+        if path.exists():
+            return path
+    fallback = DEFAULT_VOX1_TRIAL_DIR / filename
+    if fallback.exists():
+        return fallback
+    raise FileNotFoundError(f"Missing {trial_set} trial file: configured={value!r} fallback={fallback}")
 
 
 def trial_path_to_utt_id(value: str, corpus: str = "voxceleb1") -> str:
@@ -65,7 +97,19 @@ def read_trials(trial_path: Path, corpus: str = "voxceleb1", max_trials: int | N
 
 
 def vox1o_trials(config: Any, max_trials: int | None = None) -> list[dict[str, Any]]:
-    path = resolve_trial_path(config, config.sv_trials["voxceleb_o_trials_path"])
+    return vox1_trials(config, "vox1o", max_trials=max_trials)
+
+
+def vox1e_trials(config: Any, max_trials: int | None = None) -> list[dict[str, Any]]:
+    return vox1_trials(config, "vox1e", max_trials=max_trials)
+
+
+def vox1h_trials(config: Any, max_trials: int | None = None) -> list[dict[str, Any]]:
+    return vox1_trials(config, "vox1h", max_trials=max_trials)
+
+
+def vox1_trials(config: Any, trial_set: str, max_trials: int | None = None) -> list[dict[str, Any]]:
+    path = configured_vox1_trial_path(config, trial_set)
     return read_trials(path, "voxceleb1", max_trials=max_trials)
 
 
@@ -74,6 +118,20 @@ def trial_records(raw_by_utt: dict[str, dict[str, Any]], trials: list[dict[str, 
     missing = [utt_id for utt_id in utt_ids if utt_id not in raw_by_utt]
     if missing:
         raise KeyError(f"Missing {len(missing)} trial utterances from raw manifest; first={missing[:5]}")
+    return [dict(raw_by_utt[utt_id]) for utt_id in utt_ids]
+
+
+def trial_delta_records(
+    raw_by_utt: dict[str, dict[str, Any]],
+    include_trials: list[dict[str, Any]],
+    exclude_trials: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    include = {trial["utt1"] for trial in include_trials} | {trial["utt2"] for trial in include_trials}
+    exclude = {trial["utt1"] for trial in exclude_trials} | {trial["utt2"] for trial in exclude_trials}
+    utt_ids = sorted(include - exclude)
+    missing = [utt_id for utt_id in utt_ids if utt_id not in raw_by_utt]
+    if missing:
+        raise KeyError(f"Missing {len(missing)} trial-delta utterances from raw manifest; first={missing[:5]}")
     return [dict(raw_by_utt[utt_id]) for utt_id in utt_ids]
 
 
@@ -124,6 +182,23 @@ def records_for_split(
             keep = {str(record["utt_id"]) for record in records[: int(max_records)]}
             records = [record for record in records if str(record["utt_id"]) in keep]
         return records, trials
+    if split in {"vox1e", "vox1h"}:
+        trials = vox1_trials(config, split, max_trials=max_trials)
+        records = trial_records(raw_by_utt, trials)
+        if max_records is not None:
+            keep = {str(record["utt_id"]) for record in records[: int(max_records)]}
+            records = [record for record in records if str(record["utt_id"]) in keep]
+        return records, trials
+    if split == "vox1_eh":
+        o_trials = vox1o_trials(config, max_trials=max_trials)
+        eh_trials = [
+            *vox1e_trials(config, max_trials=max_trials),
+            *vox1h_trials(config, max_trials=max_trials),
+        ]
+        records = trial_delta_records(raw_by_utt, eh_trials, o_trials)
+        if max_records is not None:
+            records = records[: int(max_records)]
+        return records, eh_trials
     if split in {"vox2_train", "vox2_cohort"}:
         records = voxceleb2_records(
             raw_by_utt,
@@ -134,4 +209,3 @@ def records_for_split(
             records = records[: int(max_records)]
         return records, None
     raise ValueError(f"Unsupported split={split!r}")
-

@@ -127,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-trials", type=int, default=None)
     parser.add_argument("--reference-eer-percent", type=float, default=DEFAULT_REFERENCE_EER)
     parser.add_argument("--reference-tolerance-percent", type=float, default=0.35)
+    parser.add_argument("--skip-encoder", action="store_true")
     parser.add_argument("--skip-reference", action="store_true")
     parser.add_argument("--force-reference", action="store_true")
     parser.add_argument("--seed", type=int, default=606060)
@@ -153,31 +154,34 @@ def run(args: argparse.Namespace) -> int:
         else out_dir / "step0_gate.json"
     )
     write_json(gate_path, payload)
-    try:
-        payload["encoder_gate"] = load_one_encoder_feature(args)
-    except Exception as exc:
-        payload["encoder_gate"] = {
-            "status": "failed",
-            "error_type": exc.__class__.__name__,
-            "error": str(exc),
-            "traceback": traceback.format_exc(limit=8),
-        }
-        payload["status"] = "failed_encoder_load"
-        payload["duration_seconds"] = time.time() - started
-        write_json(gate_path, payload)
-        if args.skip_reference:
-            write_json(
-                out_dir / "runs" / args.encoder / "unprobeable.json",
-                {
-                    "encoder": args.encoder,
-                    "status": "unprobeable",
-                    "reason": "encoder_load_or_feature_tap_failed",
-                    "gate_path": str(gate_path),
-                    "error": payload["encoder_gate"],
-                },
-            )
-        print(json.dumps(payload, indent=2), flush=True)
-        return 2
+    if args.skip_encoder:
+        payload["encoder_gate"] = {"status": "skipped_by_user"}
+    else:
+        try:
+            payload["encoder_gate"] = load_one_encoder_feature(args)
+        except Exception as exc:
+            payload["encoder_gate"] = {
+                "status": "failed",
+                "error_type": exc.__class__.__name__,
+                "error": str(exc),
+                "traceback": traceback.format_exc(limit=8),
+            }
+            payload["status"] = "failed_encoder_load"
+            payload["duration_seconds"] = time.time() - started
+            write_json(gate_path, payload)
+            if args.skip_reference:
+                write_json(
+                    out_dir / "runs" / args.encoder / "unprobeable.json",
+                    {
+                        "encoder": args.encoder,
+                        "status": "unprobeable",
+                        "reason": "encoder_load_or_feature_tap_failed",
+                        "gate_path": str(gate_path),
+                        "error": payload["encoder_gate"],
+                    },
+                )
+            print(json.dumps(payload, indent=2), flush=True)
+            return 2
 
     if args.skip_reference:
         payload["reference_gate"] = {"status": "skipped_by_user"}

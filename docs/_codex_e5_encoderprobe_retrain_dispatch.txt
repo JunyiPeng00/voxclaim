@@ -1,0 +1,147 @@
+You are an autonomous executor on LUMI for spkreasoner (ICASSP, ANALYSIS-LED). Task = RE-TRAIN the E5
+encoder-probe speaker-verification heads with the PROVEN WeSpeaker recipe (the current heads are undertrained and
+INVALID), then score Vox1-O, to settle the §5.2 mechanism claim. Products under spkreasoner;
+voxprofile / sv / project_465002055 are READ-ONLY.
+
+================================================================================
+## WHY THIS RE-TRAIN (read first)
+================================================================================
+E5 asks: take each open audio-LLM's FROZEN encoder, put the SAME MHFA + arc-margin SV head on top, train it for
+speaker verification on VoxCeleb2-dev, and measure Vox1-O EER vs our WavLM-Base+MHFA baseline (1.165%). If the
+audio-LLM encoders cannot reach the WavLM neighbourhood EVEN WITH a properly trained head, that is the mechanism
+finding ("the bottleneck is the speaker-invariant LLM encoder").
+
+BUT the existing heads (outputs/encoder_probe_optimized/runs/*/mhfa_sv_head.pt) are NOT a fair test: they used
+`torch.optim.AdamW`, a step-based margin warmup (9 deg -> 0.2 rad over 1000 steps), and only ~3000-5000 steps
+(~1.5-3.5 epochs-equivalent). The proven recipe is SGD + exp LR decay + epoch-based exp margin 0->0.2 + ~10-15
+FULL epochs. An undertrained head gives a falsely-HIGH EER and would FALSELY "prove" the encoder can't do SV.
+So we MUST retrain to the proven recipe before drawing any conclusion. The current phase2_eval_eer_percent: null
+is moot - those checkpoints are discarded.
+
+================================================================================
+## AUTHORITATIVE RECIPE (match this byte-for-byte where possible)
+Reference config (READ-ONLY, Principal-specified):
+  /scratch/project_465002316/junyi/sv/wespeaker_hubert/examples/voxceleb/v4/exp/Interspeech2025_jin/vox2/MHFA_H64_Base/config.yaml
+================================================================================
+- train set     : VoxCeleb2-dev (train_data data/vox2_dev), num_class = 5994 speakers.
+- FRONTEND      : FROZEN (feature_grad_mult 0.0). For us = the audio-LLM encoder frozen (KEEP our freeze_adapter();
+                  verify sequences carry no grad). Only MHFA pooling + the arc-margin projection train.
+- pooling/head  : MHFA, head_nb 32, embed_dim 256.
+- projection    : arc_margin_intertopk_subcenter, scale 32.0, easy_margin false, do_lm false  (NOT plain AAMSoftmax
+                  -- reuse WeSpeaker's projection so it matches the WavLM baseline head exactly).
+- loss          : CrossEntropyLoss over the arc-margin logits.
+- margin        : MarginScheduler, initial_margin 0.0 -> final_margin 0.2, increase_type EXP, increase_start_epoch 2,
+                  fix_start_epoch 5, update_margin true (EPOCH-based, NOT step-based; starts at 0.0 not 9 deg).
+- optimizer     : SGD, lr 0.1, momentum 0.9, nesterov true, weight_decay 1.0e-7.
+- scheduler     : ExponentialDecrease, initial_lr 0.1 -> final_lr 0.005, warm_up_epoch 3, warm_from_zero true,
+                  scale_ratio 16.0.
+- EPOCHS        : 15  (Principal override; the config file says 10 -- use 15). num_avg 3 (average the last 3 epoch
+                  checkpoints for the eval model). save_epoch_interval 1.
+- data/aug      : raw_wav 16 kHz, num_frms 300 (~3 s chunks), aug_prob 0.6 (MUSAN + RIRS), spec_aug false,
+                  speed_perturb false, filter min 100 / max 800 frames. (Our prior run used 4 s / WeSpeaker
+                  augmentor at aug_prob 0.6 -- align to ~3 s num_frms 300 + musan/rirs to match the recipe.)
+- epoch_iter    : in the config epoch_iter = 1066 = (VoxCeleb2-dev ~1,091,584 utts) / (global batch 1024 = 8 GPU x 128).
+                  ==> our online frozen-forward CANNOT use global batch 1024 (VRAM). RECOMPUTE per run:
+                  epoch_iter = round(num_train_utts / OUR_global_batch); steps_total = 15 * epoch_iter; feed THIS
+                  epoch_iter to BOTH the MarginScheduler and the ExponentialDecrease scheduler so the epoch-anchored
+                  schedule (warm 3 ep, margin ramp ep2->5) lands at the right STEPS for our batch. Do NOT hardcode 1066.
+
+REUSE WeSpeaker's exact implementations (import from the read-only sv/wespeaker_hubert package; do NOT reimplement):
+  - projection arc_margin_intertopk_subcenter, MarginScheduler, ExponentialDecrease, the MHFA pooling.
+  Keep our online frozen-encoder forward + per-GPU adapters (the part that feeds audio-LLM hidden states to MHFA).
+
+================================================================================
+## WHAT TO CHANGE in src/spkreasoner/encoder_probe/train_score.py
+================================================================================
+- optimizer: torch.optim.AdamW (line ~481, ~637) -> SGD(lr 0.1, momentum 0.9, nesterov True, weight_decay 1e-7).
+- add ExponentialDecrease LR scheduler (0.1->0.005, warm_up_epoch 3, warm_from_zero, scale_ratio 16) stepped per
+  iteration using the recomputed epoch_iter.
+- margin: replace the step-based scheduled_aam_margin (9deg->0.2 over warmup_steps) with the EPOCH-based exp
+  MarginScheduler (0.0->0.2, increase_start_epoch 2, fix_start_epoch 5) anchored on epoch_iter.
+- projection head: AAMSoftmaxHead -> arc_margin_intertopk_subcenter (scale 32, embed 256), CrossEntropyLoss.
+- training length: drop the max_steps cap; train 15 full epochs (steps_total = 15 * epoch_iter). Checkpoint EVERY
+  epoch; at eval average the last 3 (num_avg 3).
+- KEEP freeze_adapter() + the no-grad sequence check + the online GPU-resident hidden-state forward unchanged.
+
+================================================================================
+## ENCODERS (6) + COMPUTE REALITY
+================================================================================
+qwen3_omni, kimi_audio, mimo_audio, qwen2_audio, audio_flamingo_3, salmonn -- each = its frozen encoder + a fresh
+MHFA + arc-margin head, trained independently with the recipe above.
+- ⚠ WALLCLOCK: online frozen-forward is slow and uneven (prior: qwen3_omni ~6.3 h / 5000 steps; kimi ~30.6 h /
+  3000 steps). 15 full epochs (tens of thousands of steps) is MUCH longer. MANDATORY: per-epoch checkpoint +
+  SLURM resume so a job can span multiple allocations without losing progress; log step/epoch/loss/margin/lr.
+- ORDER by feasibility: start qwen3_omni (fastest, and it is the model used in our pipeline) + qwen2_audio +
+  audio_flamingo_3; let the slow serial-adapter ones (kimi, mimo) run long with resume; salmonn optional/last.
+- If an encoder is genuinely infeasible at 15 full epochs online, consider caching its frozen multi-layer features
+  for a fixed large sample budget and training the head offline -- but ONLY if it preserves the recipe (full data,
+  same aug, same schedule). Report any such deviation explicitly; do NOT silently shrink the data.
+
+================================================================================
+## STEP-0 GATE (already passed once; re-confirm with THIS recipe/scoring)
+================================================================================
+Reproduce the WavLM-Base+MHFA reference on Vox1-O AS-Norm = 1.165% (prior harness got 1.16455%) using the SAME
+scoring path you will use for the probe heads. This proves the train->extract->AS-Norm->EER chain is valid and the
+comparison is apples-to-apples. If it does not reproduce, STOP.
+
+================================================================================
+## SCORING (the "finishing" step, after each head trains)
+================================================================================
+For each retrained head: drop the arc-margin classifier; run frozen encoder forward + MHFA pooling over (a) Vox1-O
+trial utts and (b) the Vox2 AS-Norm cohort speakers; L2-normalise; score the 37,611 vox1_O_cleaned trials with
+AS-Norm top300 against the SAME cohort PROTOCOL the WavLM reference uses (currently K=10 top300; if the all-utts
+cohort re-run has landed, compare against the all-utts WavLM number instead -- keep the comparison consistent).
+Report EER / minDCF(0.01) / Cllr / AUC per encoder, plus the MHFA per-layer weight distribution (which encoder
+layers carry speaker info) and num_avg/epoch used.
+
+================================================================================
+## OUTPUT (outputs/encoder_probe_retrain/)
+================================================================================
+- per-encoder: phase2_train_metrics.json (final loss, epochs, epoch_iter, margin/lr trace, layer_weights),
+  mhfa_arcmargin_head.pt (+ per-epoch ckpts), vox1o_sv_metrics.json (EER/minDCF/Cllr/AUC).
+- encoder_probe_retrain_table.md = the deliverable: WavLM-Base+MHFA 1.165% reference row + one row per audio-LLM
+  encoder (EER + gap-to-WavLM + layer-weight summary + epochs trained), and the mechanism verdict.
+
+================================================================================
+## INTEGRITY / GATE
+================================================================================
+- FAIR COMPARISON IS THE WHOLE POINT: train the audio-LLM heads with the SAME proven recipe the WavLM-Base+MHFA
+  1.165% baseline used. Do NOT report EER from an undertrained head. Do NOT stop early and call it a negative.
+- The finding can go either way and BOTH are publishable, reported straight: if the encoders STILL can't approach
+  WavLM after proper 15-epoch training -> mechanism confirmed (bottleneck = speaker-invariant LLM encoder); if some
+  encoder DOES approach WavLM -> the encoder retains identity and the story changes -> report it honestly.
+- Do NOT touch E1/E2/E3/E4/E6/E7/E8 or any sealed scorer.
+
+GREEN if: step-0 reproduces 1.165%; heads train the full 15-epoch recipe (SGD/exp-decay/exp-margin/num_avg3) with
+per-epoch checkpoints; Vox1-O EERs reported per encoder vs the WavLM reference with layer weights; verdict stated
+honestly. YELLOW if: some encoders couldn't finish 15 epochs (report partial epochs + the EER-vs-epoch trend, do
+not over-claim). RED if: recipe not followed (AdamW / step-margin / truncated training), step-0 fails, or an EER is
+reported from an undertrained head.
+
+================================================================================
+## LAUNCH (you run on the LOGIN node uan01; the TRAINING runs in sbatch GPU jobs)
+================================================================================
+- You (codex) are on the login node (no GPU). Do NOT contend with the other running workstreams
+  (19101101 spkr-e4 on nid005305 = E4 dissociation, and the all-utts re-run).
+- ⭐ TEST PHASE on the two Principal-provided interactive GPU nodes (srun --overlap, jobid + node):
+    job 19102023 -> nid005182   |   job 19102024 -> nid005203   (each 8x MI200, --account project_465002316)
+  Use these ONLY to validate the chain BEFORE committing batch jobs:
+    (a) step-0 gate: reproduce WavLM-Base+MHFA Vox1-O AS-Norm = 1.165% with the scoring path you will use;
+    (b) recipe wiring smoke train of qwen3_omni (the fastest encoder + the model in our pipeline): a few hundred
+        steps on ONE node -> confirm SGD + ExponentialDecrease LR + epoch-based exp MarginScheduler all fire,
+        loss decreases, the arc_margin_intertopk_subcenter projection trains, a per-epoch checkpoint saves and
+        RESUMES cleanly, and the frozen-encoder no-grad assertion holds.
+  Example overlap: `srun --overlap --jobid=19102023 -n1 --gpus=8 bash -lc '<env + python -m ...>'`.
+- ⭐ SUBMIT PHASE (only after the test phase is GREEN): submit the full 15-epoch runs as FRESH sbatch jobs to
+  partition standard-g (do NOT tie the multi-day runs to the interactive test allocations). Reuse/adapt the existing
+  launchers scripts/encoder_probe_launch.py + encoder_probe_launch_host.sh + encoder_probe_run_one_host.sh + a
+  slurm/*.sbatch in the voxprofile style (1 node / 8 GCD per encoder, job-local aiter/triton/MIOpen caches for LUMI
+  JIT lock hygiene, time near partition max with per-epoch checkpoint + auto-resume requeue).
+- STAGE, do not fire all 6 at once: qwen3_omni FIRST (validate end-to-end), then qwen2_audio + audio_flamingo_3,
+  then the slow serial-adapter ones (kimi, mimo) with long resume, salmonn last/optional. Protects the GPU budget.
+- Persist a run manifest (outputs/encoder_probe_retrain/launch_manifest.json: encoder -> jobid, node, global batch,
+  epoch_iter, steps_total, status) and update it as jobs land so the Orchestrator can track without re-deriving.
+
+FIRST print the recipe mapping (recomputed epoch_iter for your chosen global batch, steps_total, per-encoder batch +
+ETA) and the train_score.py change list, then proceed (qwen3_omni first). Print encoder_probe_retrain_table.md +
+STATUS at the end. Report progress to outputs/encoder_probe_retrain/ as you go; STOP + report on any gate failure.

@@ -68,8 +68,12 @@ def cllr_blocks(scores: np.ndarray, labels: np.ndarray) -> dict[str, float]:
     model = LogisticRegression(C=1e6, solver="lbfgs", max_iter=1000)
     model.fit(x, y)
     min_loglr = model.decision_function(x).astype(np.float64)
+    class_counts = np.bincount(y, minlength=2)
+    n_splits = int(min(5, class_counts.min()))
+    if n_splits < 2:
+        return {"cllr_min": cllr_from_loglr(min_loglr, y), "cllr_actual": cllr_from_loglr(min_loglr, y)}
     actual_loglr = np.zeros(len(scores), dtype=np.float64)
-    folds = StratifiedKFold(n_splits=5, shuffle=True, random_state=606060)
+    folds = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=606060)
     for train_idx, test_idx in folds.split(x, y):
         fold = LogisticRegression(C=1e6, solver="lbfgs", max_iter=1000)
         fold.fit(x[train_idx], y[train_idx])
@@ -80,6 +84,26 @@ def cllr_blocks(scores: np.ndarray, labels: np.ndarray) -> dict[str, float]:
     }
 
 
+def roc_auc(scores: np.ndarray, labels: np.ndarray) -> float:
+    labels = labels.astype(bool)
+    n_pos = int(labels.sum())
+    n_neg = int((~labels).sum())
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    order = np.argsort(scores)
+    sorted_scores = scores[order]
+    ranks = np.empty(scores.shape[0], dtype=np.float64)
+    start = 0
+    while start < sorted_scores.shape[0]:
+        end = start + 1
+        while end < sorted_scores.shape[0] and sorted_scores[end] == sorted_scores[start]:
+            end += 1
+        ranks[order[start:end]] = 0.5 * (start + 1 + end)
+        start = end
+    sum_pos = float(ranks[labels].sum())
+    return float((sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
 def metric_block(scores: np.ndarray, labels: np.ndarray) -> dict[str, float]:
     eer, threshold = compute_eer(scores, labels)
     out = {
@@ -87,6 +111,7 @@ def metric_block(scores: np.ndarray, labels: np.ndarray) -> dict[str, float]:
         "eer_percent": float(eer * 100.0),
         "eer_threshold": float(threshold),
         "min_dcf_p01": min_dcf(scores, labels, 0.01),
+        "auc": roc_auc(scores, labels),
     }
     out.update(cllr_blocks(scores, labels))
     return out
@@ -160,4 +185,3 @@ def asnorm_scores_for_trials(
         )
         labels[index] = bool(trial["target"])
     return normed_scores, raw_scores, labels
-

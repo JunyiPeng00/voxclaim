@@ -1,0 +1,63 @@
+You are an autonomous executor on LUMI for spkreasoner. CRITICAL VALIDATION: prove whether the `train_online`
+encoder-probe head can ACTUALLY LEARN (training loss drops below chance ln(5994)=8.70 and keeps trending down) on a
+real backbone, given ENOUGH steps. So far `train_online` has NEVER been shown to learn: the original full run was
+NaN (scale_ratio=16 bug, fixed), and both LR sweeps only ran ~190-300 steps (~0.2 epoch on 5994 classes) -- far too
+short to judge, and were throttled by packing many procs on one node. Run ONE proper full-8-GPU, multi-epoch
+learning check on the FASTEST encoder (salmonn), at the two STABLE low LRs, with margin OFF, then STOP and report.
+Do NOT launch the 6-encoder retrain. Products under spkreasoner; voxprofile / sv / project_465002055 READ-ONLY.
+
+Why this matters: per the project's encoder-probe recipe note, a head that fails to train gives a falsely-HIGH EER
+that would falsely "prove" the audio-LLM encoder cannot do speaker verification -- contaminating the paper's §5.2
+mechanism claim. We must SEE real learning on at least one config before trusting any EER or committing 6x ~44h.
+
+================================================================================
+## RUN — 2 arms, salmonn, FULL 8-GPU DDP, full epochs, margin OFF
+Launch TWO sbatch jobs, ONE PER NODE, each `-p standard-g --account=project_465002316 --nodes=1
+--ntasks-per-node=1 --gres=gpu:mi250:8 --time=18:00:00` (walltime is ~free; per-epoch checkpoints already protect
+against a wall, so be generous). Each job runs the SAME 8-GPU manual-DDP launch as
+scripts/encoder_probe_retrain_node.sh `train_body` (WORLD_SIZE=8, ranks 0-7, gloo, average_gradients), i.e. reuse
+that proven launch path. The ONLY differences from a normal retrain: margin is OFF, LR is constant, optimizer/LR
+per arm, full epochs (NO --epoch-iter-override), num_avg=1.
+
+- Arm A (adamw): `--optimizer adamw --learning-rate 5e-4 --final-lr 5e-4 --weight-decay 1e-4`
+- Arm B (sgd):   `--optimizer sgd   --learning-rate 0.005 --final-lr 0.005 --weight-decay 1e-7`
+- COMMON to both: `--encoder salmonn --scale-ratio 1 --warm-up-epoch 1 --aam-margin 0 --initial-margin 0
+  --aam-scale 32 --num-avg 1 --epochs 3 --random-chunk-samples 48000 --aug-prob 0.6 --batch-size 40
+  --speakers-per-batch 10 --utterances-per-speaker 4 --log-every 25 --save-every 500 --distributed-backend gloo`
+  (NO --epoch-iter-override => real epoch_iter ~3413 steps/epoch; 3 epochs ~10k steps, ample to see the trend.)
+- Isolated out-dir per arm: `${REPO}/outputs/encoder_probe_learn_check/salmonn_adamw_lr5e-4` and
+  `.../salmonn_sgd_lr0.005`. Do NOT write into outputs/encoder_probe_retrain/runs/.
+- To pass these flags through the 8-GPU launcher, either extend scripts/encoder_probe_retrain_node.sh with the
+  needed env knobs (OPTIMIZER, FINAL_LR, AAM_MARGIN, INITIAL_MARGIN, AAM_SCALE, NUM_AVG, WEIGHT_DECAY -- mirror the
+  existing LEARNING_RATE/WARM_UP_EPOCH knobs it already has -- plus a `train` MODE that runs train_body ONLY, no
+  embed/score), OR write a small dedicated sbatch that inlines the same 8-GPU train_body loop. Either is fine; keep
+  it reusable. KEEP the existing defaults intact (so a normal retrain is unchanged).
+
+## ENV (same as encoder_probe_retrain_node.sh; do NOT change torch version)
+- module load LUMI; module load PyTorch/2.6.0-rocm-6.2.4-python-3.12-singularity-20250404; inside
+  `singularity shell "$SIF"`; PYTHON_BIN=/user-software/venv/pytorch/bin/python;
+  PYTHONPATH=${REPO}/src:/scratch/project_465002316/junyi/spktag/voxprofile/.deps/lalm_eval; per-job-local
+  AITER/TRITON/TORCHINDUCTOR/MIOPEN caches. REPO=/scratch/project_465002316/junyi/spkreasoner.
+
+## WHAT TO DO AFTER LAUNCH (do NOT block for hours)
+- Confirm BOTH jobs start training: each writes runs/salmonn/train_online_log.jsonl, loss rows appear, no immediate
+  traceback / model-load failure, margin logs as 0.000, lr logs at ~the constant target after warmup.
+- Wait only until each arm has logged through roughly step ~600-1000 (enough to see no crash + an initial trend),
+  then STOP. Write a short note `outputs/encoder_probe_learn_check/launch_status.md` with: the two job IDs, nodes,
+  the first ~5 logged (step,loss,lr,margin) per arm, and whether loss is so far trending down / flat / up.
+- Then STOP. The Principal's orchestrator (Claude) will monitor the loss over the next hours. Do NOT wait for the
+  full 3 epochs, do NOT launch the 6-encoder retrain, do NOT score.
+
+## GATE / what we are looking for (state this in launch_status.md)
+- The real verdict (judged later from the loss curve): GREEN = loss drops clearly below 8.70 within ~1 epoch
+  (~3413 steps) and keeps trending down on at least one arm => train_online CAN learn; the earlier "no learning" was
+  just too-few-steps. RED = loss stays >= ~8.7 / keeps climbing through a full epoch on BOTH arms => deeper issue
+  (suspect arc scale=32 too steep for frozen features, or a train_online learning bug) -- then we lower scale or
+  audit, and do NOT trust any EER yet.
+- STOP and report immediately if a job fails to start (model load / env / the new launcher plumbing).
+
+SCOPE GUARD: salmonn learning-check only. Do NOT touch E4 (array 19101233), outputs/encoder_probe_retrain/runs,
+WavLM, the named cohort, or the reasoner. Do NOT launch the 6-encoder retrain. voxprofile + sv + project_465002055
+are READ-ONLY.
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_e5_learn_check_dispatch.txt

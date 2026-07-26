@@ -1,0 +1,82 @@
+You are an autonomous executor on LUMI for spkreasoner. Goal: empirically pick an appropriate `initial_lr`
+for the E5 encoder-probe head training (frozen audio-LLM encoder + WeSpeaker MHFA/arc-margin SV head, SGD),
+BEFORE committing 6 encoders x ~44h. Do a short single-GPU LR sweep, report, and STOP. Do NOT launch the
+full retrain. Products under spkreasoner; voxprofile / sv / project_465002055 are READ-ONLY.
+
+================================================================================
+## WHY (context)
+The previous full E5 retrain (jobs 19106291-96) DIVERGED to NaN loss on 4/6 encoders and never learned
+(loss stuck at the chance level ln(5994)=8.70) on all 6. Root cause: the LR scheduler's `scale_ratio` was
+16.0, so effective LR = initial_lr(0.1) x scale_ratio(16) x decay ran at 0.37-0.88 (confirmed: NaN at
+lr=0.470; survivors at lr=0.59-0.70). FIX ALREADY APPLIED: `--scale-ratio` default is now 1.0 in
+src/spkreasoner/encoder_probe/train_score.py and scripts/encoder_probe_retrain_node.sh passes `--scale-ratio 1`.
+We must NOT blindly inherit a LR: the reference config.yaml's AdamW 5e-4 is for FINE-TUNING the whole W2V-BERT
+front (different regime); our regime is a FROZEN encoder + a shallow head from scratch. Pick the LR by measurement.
+
+Note on the WeSpeaker ExponentialDecrease scheduler: the exp decay is computed over the FULL run from iter 0,
+so warmup eats into the peak. With scale_ratio=1, effective peak ~= initial_lr x (final_lr/initial_lr)^(warmup/total).
+With warm_up_epoch=1 and epoch_iter_override=150 over 2 epochs, the peak ~= initial_lr is reached right after the
+first 150 steps. So `initial_lr` is the real knob; sweep it.
+
+## ENV (REUSE the existing, demonstrably-working encoder-probe path; do NOT switch to 2.7.1 here)
+- Use the SAME container/env as scripts/encoder_probe_retrain_node.sh: `module load LUMI` then
+  `module load PyTorch/2.6.0-rocm-6.2.4-python-3.12-singularity-20250404`, run inside `singularity shell "$SIF"`,
+  PYTHON_BIN=/user-software/venv/pytorch/bin/python, PYTHONPATH=${REPO}/src:/scratch/project_465002316/junyi/spktag/voxprofile/.deps/lalm_eval.
+  This path already ran all 6 encoders' frozen forward for hours, so it is fine. Changing the torch version now
+  would add a confounding variable -- keep it fixed. Use per-job-local AITER/TRITON/TORCHINDUCTOR/MIOPEN caches
+  (mirror the env-var block in encoder_probe_retrain_node.sh) to avoid cache races between parallel GPUs.
+- REPO=/scratch/project_465002316/junyi/spkreasoner.
+
+## SWEEP DESIGN
+- Encoders (2 representatives spanning the heavy/slow <-> fast and the feature-scale range): `qwen3_omni` and `salmonn`.
+- initial_lr grid: {0.05, 0.1, 0.2}.
+- => 6 sweep points. Run them IN PARALLEL on ONE node (sbatch -p standard-g --gres=gpu:mi250:8 --nodes=1,
+  --time=02:00:00), each point a SINGLE-GPU process: WORLD_SIZE=1, RANK=0, LOCAL_RANK=0,
+  `env -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES=<gpu>` -- assign
+  qwen3_omni -> GPU 0,1,2 (lr 0.05,0.1,0.2) and salmonn -> GPU 3,4,5 (lr 0.05,0.1,0.2). Wait on all 6 pids.
+- Per-point command (single process):
+    "${PYTHON_BIN}" -m spkreasoner.encoder_probe.train_score train-online \
+      --encoder <enc> \
+      --out-dir ${REPO}/outputs/encoder_probe_lr_sweep/<enc>_lr<lr> \
+      --device cuda:0 --distributed-backend gloo \
+      --batch-size <bs> --speakers-per-batch <spb> --utterances-per-speaker 4 \
+      --epochs 2 --epoch-iter-override 150 \
+      --learning-rate <lr> --scale-ratio 1 --warm-up-epoch 1 --final-lr 0.005 \
+      --aam-margin 0.2 --initial-margin 0.0 --num-avg 1 \
+      --random-chunk-samples 48000 --aug-prob 0.6 \
+      --no-resume --log-every 5 --save-every 0
+  where (bs, spb): qwen3_omni=(96,24); salmonn=(40,10)  [keep spb*4==bs, matching the launcher].
+- Each point is isolated in its own --out-dir so NOTHING touches outputs/encoder_probe_retrain/runs/. ~300 steps each.
+  num_avg=1 + save-every=0 avoids the end-of-run averaging error (we only need the loss curve, not a final head).
+
+## WHAT TO MEASURE / READ
+- For each (encoder, lr) parse runs/<enc>/train_online_log.jsonl: loss at step ~50, ~150, ~300; min loss; and
+  whether any non-finite (NaN/inf) occurred (the run also writes status="failed_nonfinite_loss" if it tripped).
+- HEALTHY = loss drops clearly below 8.70 within ~150 steps, roughly monotone, no NaN. A small loss BUMP when the
+  arc margin engages in epoch 2 (after step 150) is NORMAL, not divergence -- do not misread it.
+- Expected pattern: larger LR drops faster until it destabilizes. Pick the LARGEST initial_lr that is still stable
+  AND drops fastest. Report per-encoder. If qwen3_omni and salmonn disagree, report BOTH best values (we will use a
+  per-encoder LR at relaunch).
+
+## ALSO PREP THE RELAUNCH KNOB (so the follow-up commit is trivial; do this, then verify, do NOT launch full)
+- Add an optional `LEARNING_RATE` and `WARM_UP_EPOCH` env var to scripts/encoder_probe_retrain_node.sh AND
+  slurm/encoder_probe_retrain.sbatch, threaded into the train-online `--learning-rate` / `--warm-up-epoch` flags
+  (defaults preserved: 0.1 / 3 if unset). This lets the eventual full relaunch pass the chosen per-encoder LR via
+  env without editing code. Confirm `--mode smoke` still parses (a 1-2 step dry parse is enough; no need to train).
+
+## OUTPUT (outputs/encoder_probe_lr_sweep/)
+- sweep_report.md: a table {encoder x lr -> loss@50, loss@150, loss@300, min_loss, nan?} + a clear RECOMMENDATION
+  (single LR if both encoders agree, else per-encoder) + one or two sentences of reasoning.
+- keep the per-point train_online_log.jsonl under each <enc>_lr<lr>/runs/<enc>/.
+
+## GATE
+- GREEN if: all 6 points ran, the loss curves clearly separate a stable-and-learning LR from a too-hot one, and the
+  report gives a defensible recommended initial_lr (per-encoder if needed). STOP and report. Do NOT scancel anything,
+  do NOT launch the full 6x retrain, do NOT delete outputs/encoder_probe_retrain/runs/ -- those are the Principal's
+  next-step decisions. If a point fails to even start (model load / env), STOP and report the traceback.
+
+SCOPE GUARD: LR sweep + relaunch-knob prep only. Do NOT touch E4 (array 19101233), the existing
+outputs/encoder_probe_retrain/runs, WavLM, the named cohort, or the reasoner. voxprofile + sv + project_465002055
+are READ-ONLY.
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_e5_lr_sweep_dispatch.txt

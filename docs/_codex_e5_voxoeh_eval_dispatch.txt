@@ -1,0 +1,53 @@
+You are an autonomous executor on LUMI for spkreasoner. Extend the E5 encoder-probe evaluation from VoxCeleb1-O
+ONLY to the full O / E / H trio (the standard SV reporting set), reusing the ALREADY-TRAINED heads and the
+ALREADY-EXTRACTED vox2 cohort — this is an EMBED + SCORE job, NO training. Products under spkreasoner;
+voxprofile / sv / project_465002055 are READ-ONLY. REPO=/scratch/project_465002316/junyi/spkreasoner.
+
+================================================================================
+## WHAT EXISTS (reuse, do not recompute)
+- 6 trained margin-0/s16 probe heads: outputs/encoder_probe_final/<enc>/runs/<enc>/mhfa_arcmargin_head.pt
+  (encoders: qwen3_omni, kimi_audio, salmonn, audio_flamingo_3, mimo_audio, qwen2_audio). These give the
+  current O EERs (1.11/1.99/2.26/9.70/11.21/17.05). Use THESE heads unchanged.
+- Per-encoder vox2 cohort embeddings already on disk: outputs/encoder_probe_final/<enc>/embeddings/<enc>/vox2_cohort/
+  (5994 speakers, K=10). Reuse for AS-Norm (top-300) — do NOT re-embed the cohort.
+- vox1-O embeddings already on disk: outputs/encoder_probe_final/<enc>/embeddings/<enc>/vox1o/ (4708 utts).
+- Trial lists (READ-ONLY, project_465002055):
+  /scratch/project_465002316/junyi/sv/wespeaker_hubert/examples/voxceleb/v4/data/vox1/trials/
+    vox1_O_cleaned.kaldi (37,611 trials) / vox1_E_cleaned.kaldi (~579,818) / vox1_H_cleaned.kaldi (~550,894).
+  Confirm the kaldi 3-col format (label utt1 utt2) matches what read_trials() in src/spkreasoner/encoder_probe/data.py
+  expects; the O path is already wired via config sv_trials voxceleb_o_trials_path — add E and H the same way.
+
+## WHAT TO DO
+1. Wire E/H trial paths: add voxceleb_e_trials_path / voxceleb_h_trials_path to the resolved config (or pass the
+   .kaldi paths directly), and a loader (mirror vox1o_trials → vox1e_trials / vox1h_trials via read_trials).
+2. Identify the UNION of vox1 utts referenced by E ∪ H trials (full VoxCeleb1, ~150k utts) MINUS the 4708 O utts
+   already embedded. Embed that delta with each encoder's EXISTING head (embed-online path, --split vox1_eh or a new
+   split that enumerates these utts; full-utterance embedding, fp16, sharded 8-way per node). Audio LMDB =
+   the same wespeaker_vox1 lmdb used for O. Reuse vox1o embeddings for the O subset (do not re-embed).
+3. Score O, E, H separately, each with AS-Norm top-300 against the existing vox2 cohort (same protocol/code as the
+   O scoring, score_embeddings / phase2_score). Report EER%, minDCF(0.01), Cllr, AUC per (encoder, trial set).
+4. Run the 6 encoders in PARALLEL (one sbatch per encoder, --gres=gpu:mi250:8, 8-way shard the vox1 embed). Embed
+   is forward-only (no backward/no aug) so it is much cheaper than training; still give --time 12:00:00 buffer.
+
+## ENV (same as scripts/encoder_probe_retrain_node.sh; do NOT change torch version)
+module load LUMI; module load PyTorch/2.6.0-rocm-6.2.4-python-3.12-singularity-20250404; inside `singularity shell "$SIF"`;
+PYTHON_BIN=/user-software/venv/pytorch/bin/python; PYTHONPATH=${REPO}/src:/scratch/project_465002316/junyi/spktag/voxprofile/.deps/lalm_eval;
+per-job-local AITER/TRITON/TORCHINDUCTOR/MIOPEN caches; ROCR_VISIBLE_DEVICES to select GPUs.
+
+## OUTPUT (outputs/encoder_probe_oeh/)
+- per-encoder vox1o/E/H metrics json (asnorm block) + a combined table
+  outputs/encoder_probe_oeh/oeh_table.md: rows=6 encoders, cols = O / E / H EER% (and Cllr), so the paper can cite
+  O/E/H. Re-confirm the O column matches the existing O EERs (sanity: same head, same protocol → must reproduce
+  1.11/1.99/... within rounding; if it does NOT, STOP and report — means the E/H wiring changed the O path).
+
+## GATE
+- GREEN if all 6 encoders produce O/E/H EERs, the O column reproduces the known O numbers (sanity), and E/H are
+  reported with tight protocol parity (same cohort, same AS-Norm top-300). E/H are EXPECTED to be higher than O
+  (harder, more speakers) — that is fine, report as-is. STOP and report the table. Do NOT retrain, do NOT touch the
+  trained heads / E4 / retrain outputs.
+- STOP and report immediately if: trial-format mismatch, missing vox1 utts in the LMDB, or the O sanity fails.
+
+SCOPE GUARD: O/E/H eval (embed + score) on the EXISTING margin-0 heads only. No training, no head changes. Reuse
+cohort + vox1o embeddings. voxprofile + sv + project_465002055 READ-ONLY.
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_e5_voxoeh_eval_dispatch.txt

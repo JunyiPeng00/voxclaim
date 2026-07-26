@@ -1,0 +1,71 @@
+You are an autonomous executor on LUMI for spkreasoner. Fix the E5 `train_online` data pipeline: replace the
+SYNCHRONOUS single-threaded batch loading with a MULTI-WORKER torch DataLoader + prefetch, so the GPU stops
+starving on LMDB decode/resample/aug. Implement, smoke-test the speedup, report, STOP. Do NOT launch the 6-encoder
+retrain. voxprofile / sv / project_465002055 READ-ONLY. REPO=/scratch/project_465002316/junyi/spkreasoner.
+
+================================================================================
+## PROBLEM (confirmed)
+In `src/spkreasoner/encoder_probe/train_score.py` `train_online`, each step loads its batch synchronously on the
+main process: `raw_batch = [dataset[int(index)] for index in indices]` (~L1004), where `Vox2SpeakerDataset.__getitem__`
+does LMDB read + resample + augment. With no DataLoader workers / prefetch, the GPU sits at 0% util waiting on I/O
+(observed: `cl_sync_io_wait`/`futex_wait`), ~12-13 s/step. The encoder forward (`encode_batch_items`) is GPU work and
+MUST stay on the main process; only the CPU-heavy per-sample loading should move to workers.
+
+## CHANGE — multi-worker DataLoader(batch_sampler=sampler) + prefetch
+- In `train_online`, build a `torch.utils.data.DataLoader(dataset, batch_sampler=sampler, num_workers=<N>,
+  prefetch_factor=<P>, persistent_workers=(N>0), collate_fn=simple_audio_collate, pin_memory=False)` and iterate it
+  per epoch: `for batch_index, raw_batch in enumerate(loader): ...`. `simple_audio_collate` already returns the list
+  of item dicts unchanged, so `encode_batch_items(adapter, raw_batch, ...)` is unchanged downstream.
+- The `SpeakerBalancedBatchSampler` is the `batch_sampler`; it runs in the MAIN process (workers only fetch the
+  indices it emits), so `sampler.set_epoch(epoch)` before each epoch still controls the per-epoch RNG. Keep the
+  resume-skip semantics: still compute `current_iter = epoch*epoch_iter + batch_index`, skip while `< step`, break at
+  `>= steps_total`. Keep `lr_scheduler.step(current_iter)` / `margin_scheduler.step(current_iter)` exactly as now.
+- num_workers>0 + persistent_workers across the 3-15 epochs; verify set_epoch still yields DIFFERENT data each epoch
+  (the sampler seeds RNG with `seed + rank*... + epoch*...`).
+
+## FORK-SAFETY (the real trap — handle explicitly)
+With num_workers>0 the dataset is forked into worker processes. LMDB handles opened in the MAIN process before fork
+are NOT fork-safe. So:
+- `Vox2SpeakerDataset.resolver()` already opens the audio `LmdbAudioResolver` LAZILY on first `__getitem__` (i.e. in
+  the worker). KEEP that. Verify `LmdbAudioResolver` opens the LMDB env read-only with `lock=False` (and a sane
+  `readahead`/`max_readers`) so many worker processes can read concurrently; if it currently opens with lock=True or
+  eagerly, fix it to lazy + readonly + lock=False.
+- The augmentor `WeSpeakerWaveformAugmentor` is currently constructed in the MAIN process (`build_reference_augmentor`)
+  and may hold open reverb/noise LMDB handles -> NOT fork-safe. Make its LMDB opens LAZY (first use inside the worker)
+  too, OR re-initialize the augmentor (and resolver) per worker via a `worker_init_fn`. Whichever is cleaner; the
+  invariant is: NO LMDB/file handle is opened in the main process and then used inside a worker.
+- Confirm `dataset.close()` in the `finally` still works (don't double-close handles that now live in workers).
+
+## CLI / launcher knobs
+- Add to the `train-online` subparser: `--num-workers` (int, default 6) and `--prefetch-factor` (int, default 4).
+  When num_workers==0, fall back to the current synchronous path (so nothing breaks).
+- Thread `NUM_WORKERS` / `PREFETCH_FACTOR` env through `scripts/encoder_probe_retrain_node.sh` (mirror the existing
+  LEARNING_RATE/etc. knobs) so sbatch can set them. Note LUMI standard-g nodes have ~64 cores; with 8 ranks/node,
+  num_workers≈6 (=> ~48 worker procs) is a reasonable default — keep it configurable.
+
+## SMOKE TEST (prove the speedup; do NOT block for hours)
+- Run a SHORT mimo_audio test with the new loader: single node, full-8-GPU train_body, `--num-workers 6
+  --prefetch-factor 4 --optimizer adamw --learning-rate 5e-4 --final-lr 5e-4 --aam-scale 16 --aam-margin 0
+  --initial-margin 0 --num-avg 1 --epoch-iter-override 400 --epochs 1 --aug-prob 0.6 --log-every 25 --save-every 0`,
+  out-dir `${REPO}/outputs/encoder_probe_dlcheck/mimo_workers`. Let it reach ~step 200-400.
+- Measure s/step (from train_online_log.jsonl `elapsed_seconds` deltas) and compare to the OLD synchronous mimo run
+  (~12-13 s/step, in outputs/encoder_probe_mimo_check/mimo_full). Also confirm GPU is now actually busy (not 0%).
+- Also do a quick num_workers=0 vs 6 A/B (a few dozen steps each) so the speedup is attributable to the loader.
+- Write `outputs/encoder_probe_dlcheck/dataloader_speedup.md`: s/step old vs new, num_workers used, any fork-safety
+  fix made, and confirmation the loss trajectory shape is unchanged (sanity).
+
+## ENV (same as encoder_probe_retrain_node.sh; do NOT change torch version)
+module load LUMI; module load PyTorch/2.6.0-rocm-6.2.4-python-3.12-singularity-20250404; inside `singularity shell "$SIF"`;
+PYTHON_BIN=/user-software/venv/pytorch/bin/python; PYTHONPATH=${REPO}/src:/scratch/project_465002316/junyi/spktag/voxprofile/.deps/lalm_eval;
+per-job-local AITER/TRITON/TORCHINDUCTOR/MIOPEN caches.
+
+## GATE
+- GREEN if: the multi-worker loader runs without fork/LMDB errors, GPU util is no longer ~0, s/step drops materially
+  vs the synchronous baseline, and the loss trajectory shape is unchanged. num_workers=0 still works (fallback).
+- STOP and report (with the speedup table). Do NOT launch the 6-encoder retrain, do NOT score, do NOT touch
+  outputs/encoder_probe_retrain/runs or E4.
+
+SCOPE GUARD: DataLoader-workers/prefetch change to train_online + its smoke test only. Keep batch-sweep / embed-online
+paths working. voxprofile + sv + project_465002055 READ-ONLY.
+
+RUN: cd /pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner && codex exec --dangerously-bypass-approvals-and-sandbox < docs/_codex_e5_dataloader_workers_dispatch.txt
