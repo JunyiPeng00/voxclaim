@@ -370,7 +370,21 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
     )
 
     def with_leaf_components(selection: int) -> list[tuple[str, str, str, str]]:
-        synthetic = list(index)
+        synthetic = [
+            (
+                path,
+                *(
+                    ("100755", CHECK_MISSING_ORIGINAL_BLOB)
+                    if path == "scripts/check_missing.py"
+                    else RECIPE_SCAFFOLD_TRIPLES["examples/voxceleb/v1/run.sh"]
+                    if path == "examples/voxceleb/v1/run.sh"
+                    else (mode, oid)
+                ),
+                stage,
+            )
+            for path, mode, oid, stage in index
+            if path != "tools/check_missing.py"
+        ]
         replacements: dict[str, tuple[str, str]] = {}
         if selection & 1:
             synthetic.append(
