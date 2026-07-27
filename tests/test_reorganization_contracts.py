@@ -407,7 +407,19 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
     )
 
     def with_e4_asr_components(selection: int) -> list[tuple[str, str, str, str]]:
-        synthetic = list(index)
+        synthetic = [
+            (
+                path,
+                *(
+                    ("100644", E4_ASR_ORIGINAL_BLOB)
+                    if path == "scripts/e4_asr_shard.py"
+                    else (mode, oid)
+                ),
+                stage,
+            )
+            for path, mode, oid, stage in index
+            if path != E4_ASR_DESTINATION
+        ]
         replacements: dict[str, tuple[str, str]] = {}
         if selection & 1:
             synthetic.append(
@@ -429,6 +441,14 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
         ]
 
     synthetic_complete_forwarder = with_e4_asr_components(3)
+    _assert_legacy_index_state(
+        with_e4_asr_components(0),
+        legacy_triples,
+        git_object,
+        check_missing_facade_blob,
+        future_recipe_blob,
+        e4_asr_facade_blob,
+    )
     _assert_legacy_index_state(
         synthetic_complete_forwarder,
         legacy_triples,
