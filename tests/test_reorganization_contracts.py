@@ -41,6 +41,40 @@ RECIPE_SCAFFOLD_PATH_MODES = {
     "examples/voxceleb/v1/local/.gitkeep": "100644",
     "examples/voxceleb/v1/slurm/.gitkeep": "100644",
 }
+RECIPE_SCAFFOLD_TRIPLES = {
+    "examples/voxceleb/v1/README.md": (
+        "100644",
+        "e01af02de255b8268da5c7ffddc2d7898a2a4738",
+    ),
+    "examples/voxceleb/v1/run.sh": (
+        "100755",
+        "f8acf1a2e39f8b2d8f4e81d8955a3e21104aa832",
+    ),
+    "examples/voxceleb/v1/conf/.gitkeep": (
+        "100644",
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    ),
+    "examples/voxceleb/v1/local/.gitkeep": (
+        "100644",
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    ),
+    "examples/voxceleb/v1/slurm/.gitkeep": (
+        "100644",
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    ),
+}
+CHECK_MISSING_ORIGINAL_BLOB = "57dec8673aade1e7c5984d0d1fdc2eefab1c561d"
+CHECK_MISSING_FACADE = b'''#!/usr/bin/env python3
+"""Silent compatibility facade for ``tools/check_missing.py``."""
+from __future__ import annotations
+
+from pathlib import Path
+import runpy
+
+if __name__ == "__main__":
+    target = Path(__file__).resolve().parents[1] / "tools" / "check_missing.py"
+    runpy.run_path(str(target), run_name="__main__")
+'''
 SLURM_HASHES = {
     "slurm/e4_asr_64shard.sbatch": (
         "558b0616fd99b06acb6676d07c74f120577fe200eab266e08cc28068dbfcab6b",
@@ -103,6 +137,10 @@ SLURM_HASHES = {
         "3fe01aa0b4474a96d2a627b5595e1b93230d79fb440994dde386a9edc5749af0",
     ),
 }
+
+
+def _git_blob_oid(data: bytes) -> str:
+    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
 
 def _manifest_rows() -> list[dict[str, str]]:
@@ -194,17 +232,18 @@ def _assert_legacy_index_state(
     index: list[tuple[str, str, str, str]],
     legacy_triples: list[tuple[str, str, str]],
     manifest_blob: str,
+    facade_blob: str,
+    future_recipe_blob: str,
 ) -> None:
     assert len({path for path, _, _, _ in index}) == len(index)
     assert all(stage == "0" and mode in {"100644", "100755"} for _, mode, _, stage in index)
 
     legacy_paths = {path for path, _, _ in legacy_triples}
-    extras = {path for path, _, _, _ in index} - legacy_paths
-    valid_extras = (
-        CONTRACT_PATHS,
-        CONTRACT_PATHS | set(RECIPE_SCAFFOLD_PATH_MODES),
-    )
-    assert extras in valid_extras
+    current_paths = legacy_paths | CONTRACT_PATHS | set(RECIPE_SCAFFOLD_PATH_MODES)
+    leaf_paths = current_paths | {"tools/check_missing.py"}
+    index_paths = {path for path, _, _, _ in index}
+    assert index_paths in (current_paths, leaf_paths)
+    is_leaf = index_paths == leaf_paths
 
     contracts = {
         path: (mode, oid)
@@ -215,16 +254,42 @@ def _assert_legacy_index_state(
     assert all(mode == "100644" for mode, _ in contracts.values())
     assert contracts["tests/contracts/reorganization_interfaces.tsv"][1] == manifest_blob
 
-    if extras == valid_extras[1]:
-        scaffold_modes = {
-            path: mode
-            for path, mode, _, _ in index
-            if path in RECIPE_SCAFFOLD_PATH_MODES
-        }
-        assert scaffold_modes == RECIPE_SCAFFOLD_PATH_MODES
+    scaffold = {
+        path: (mode, oid)
+        for path, mode, oid, _ in index
+        if path in RECIPE_SCAFFOLD_PATH_MODES
+    }
+    expected_scaffold = dict(RECIPE_SCAFFOLD_TRIPLES)
+    if is_leaf:
+        expected_scaffold["examples/voxceleb/v1/run.sh"] = (
+            "100755",
+            future_recipe_blob,
+        )
+    assert scaffold == expected_scaffold
+    assert {path: mode for path, (mode, _) in scaffold.items()} == (
+        RECIPE_SCAFFOLD_PATH_MODES
+    )
 
-    legacy = [(path, mode, oid) for path, mode, oid, _ in index if path not in extras]
-    assert legacy == legacy_triples
+    expected_legacy = list(legacy_triples)
+    if is_leaf:
+        expected_legacy = [
+            (path, "100755", facade_blob)
+            if path == "scripts/check_missing.py"
+            else (path, mode, oid)
+            for path, mode, oid in expected_legacy
+        ]
+        tool = [
+            (mode, oid)
+            for path, mode, oid, _ in index
+            if path == "tools/check_missing.py"
+        ]
+        assert tool == [("100755", CHECK_MISSING_ORIGINAL_BLOB)]
+    legacy = [
+        (path, mode, oid)
+        for path, mode, oid, _ in index
+        if path in legacy_paths
+    ]
+    assert legacy == expected_legacy
 
 
 def test_manifest_exact_and_matches_legacy_index() -> None:
@@ -244,7 +309,7 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
     assert hashlib.sha256(row_bytes).hexdigest() == (
         "d0f8d3736c118db77ee2f1e8628f8db25cf340a726b994a2a97c8432839cdb61"
     )
-    git_object = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+    git_object = _git_blob_oid(data)
     assert git_object == "a8219b05f9ec3aff1dc0e9526e3ae18786f7950f"
 
     parsed = list(csv.reader(io.StringIO(data.decode("utf-8"), newline=""), delimiter="\t"))
@@ -271,55 +336,132 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
         mode, oid, stage = (field.decode("ascii") for field in fields)
         index.append((path_bytes.decode("utf-8"), mode, oid, stage))
     legacy_triples = [(row[0], row[1], row[2]) for row in body]
-    _assert_legacy_index_state(index, legacy_triples, git_object)
+    current_recipe = subprocess.run(
+        [
+            "git",
+            "cat-file",
+            "blob",
+            "f8acf1a2e39f8b2d8f4e81d8955a3e21104aa832",
+        ],
+        cwd=ROOT,
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout
+    assert _git_blob_oid(current_recipe) == (
+        "f8acf1a2e39f8b2d8f4e81d8955a3e21104aa832"
+    )
+    old_recipe_token = b"scripts/check_missing.py"
+    new_recipe_token = b"tools/check_missing.py"
+    assert current_recipe.count(old_recipe_token) == 2
+    assert current_recipe.count(new_recipe_token) == 0
+    future_recipe = current_recipe.replace(old_recipe_token, new_recipe_token)
+    assert future_recipe.count(old_recipe_token) == 0
+    assert future_recipe.count(new_recipe_token) == 2
+    assert future_recipe.replace(new_recipe_token, old_recipe_token) == current_recipe
+    future_recipe_blob = _git_blob_oid(future_recipe)
+    facade_blob = _git_blob_oid(CHECK_MISSING_FACADE)
 
-    synthetic_current = [
-        (path, mode, oid, "0") for path, mode, oid in legacy_triples
-    ] + [
-        (
-            "tests/contracts/reorganization_interfaces.tsv",
-            "100644",
-            git_object,
-            "0",
-        ),
-        ("tests/test_reorganization_contracts.py", "100644", "1" * 40, "0"),
-    ]
-    _assert_legacy_index_state(synthetic_current, legacy_triples, git_object)
+    _assert_legacy_index_state(
+        index,
+        legacy_triples,
+        git_object,
+        facade_blob,
+        future_recipe_blob,
+    )
 
-    scaffold_entries = [
-        (path, mode, "2" * 40, "0")
-        for path, mode in RECIPE_SCAFFOLD_PATH_MODES.items()
-    ]
-    synthetic_complete = synthetic_current + scaffold_entries
-    _assert_legacy_index_state(synthetic_complete, legacy_triples, git_object)
+    def with_leaf_components(selection: int) -> list[tuple[str, str, str, str]]:
+        synthetic = list(index)
+        replacements: dict[str, tuple[str, str]] = {}
+        if selection & 1:
+            synthetic.append(
+                (
+                    "tools/check_missing.py",
+                    "100755",
+                    CHECK_MISSING_ORIGINAL_BLOB,
+                    "0",
+                )
+            )
+        if selection & 2:
+            replacements["scripts/check_missing.py"] = ("100755", facade_blob)
+        if selection & 4:
+            replacements["examples/voxceleb/v1/run.sh"] = (
+                "100755",
+                future_recipe_blob,
+            )
+        return [
+            (path, *replacements.get(path, (mode, oid)), stage)
+            for path, mode, oid, stage in synthetic
+        ]
+
+    synthetic_complete_leaf = with_leaf_components(7)
+    _assert_legacy_index_state(
+        synthetic_complete_leaf,
+        legacy_triples,
+        git_object,
+        facade_blob,
+        future_recipe_blob,
+    )
 
     partials_rejected = 0
-    for selection in range(1, 1 << len(scaffold_entries)):
-        if selection == (1 << len(scaffold_entries)) - 1:
-            continue
-        partial = [
-            entry
-            for position, entry in enumerate(scaffold_entries)
-            if selection & (1 << position)
-        ]
+    for selection in range(1, 7):
         try:
             _assert_legacy_index_state(
-                synthetic_current + partial,
+                with_leaf_components(selection),
                 legacy_triples,
                 git_object,
+                facade_blob,
+                future_recipe_blob,
             )
         except AssertionError:
             partials_rejected += 1
         else:
-            raise AssertionError(f"partial scaffold accepted: {partial}")
-    assert partials_rejected == 30
+            raise AssertionError(f"partial check-missing leaf accepted: {selection}")
+    assert partials_rejected == 6
 
     try:
         _assert_legacy_index_state(
-            synthetic_current
-            + [("unlisted-extra-control.txt", "100644", "3" * 40, "0")],
+            [
+                (path, "100644", oid, stage)
+                if path == "tools/check_missing.py"
+                else (path, mode, oid, stage)
+                for path, mode, oid, stage in synthetic_complete_leaf
+            ],
             legacy_triples,
             git_object,
+            facade_blob,
+            future_recipe_blob,
+        )
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("wrong tool mode accepted")
+
+    try:
+        _assert_legacy_index_state(
+            [
+                (path, mode, "3" * 40, stage)
+                if path == "scripts/check_missing.py"
+                else (path, mode, oid, stage)
+                for path, mode, oid, stage in synthetic_complete_leaf
+            ],
+            legacy_triples,
+            git_object,
+            facade_blob,
+            future_recipe_blob,
+        )
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("wrong facade blob accepted")
+
+    try:
+        _assert_legacy_index_state(
+            synthetic_complete_leaf
+            + [("unlisted-extra-control.txt", "100644", "4" * 40, "0")],
+            legacy_triples,
+            git_object,
+            facade_blob,
+            future_recipe_blob,
         )
     except AssertionError:
         pass
