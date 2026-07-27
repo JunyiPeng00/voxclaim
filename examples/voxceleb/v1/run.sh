@@ -86,8 +86,8 @@ fi
 
 if (( stage <= 0 && stop_stage >= 0 )); then
     if (( dry_run )); then
-        printf 'STAGE 0: python %s/scripts/check_missing.py\n' "$REPO_ROOT"
+        printf 'STAGE 0: python %s/tools/check_missing.py\n' "$REPO_ROOT"
     else
-        python "$REPO_ROOT/scripts/check_missing.py"
+        python "$REPO_ROOT/tools/check_missing.py"
     fi
 fi
