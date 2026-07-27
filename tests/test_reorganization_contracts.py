@@ -96,6 +96,50 @@ if __name__ == "__main__":
     )
     runpy.run_path(str(target), run_name="__main__")
 '''
+E4_FINALIZE_ORIGINAL_BLOB = "1f964bb7a747de684c7930c4ee63a16fdda951c0"
+E4_FINALIZE_SOURCE = "scripts/e4_dissociation_finalize.py"
+E4_FINALIZE_DESTINATION = "examples/voxceleb/v1/local/e4/finalize.py"
+E4_FINALIZE_FACADE = b'''"""Silent compatibility facade for ``examples/voxceleb/v1/local/e4/finalize.py``."""
+from __future__ import annotations
+
+from pathlib import Path
+import runpy
+
+
+if __name__ == "__main__":
+    target = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "voxceleb"
+        / "v1"
+        / "local"
+        / "e4"
+        / "finalize.py"
+    )
+    runpy.run_path(str(target), run_name="__main__")
+'''
+E4_OMNI_ORIGINAL_BLOB = "5ac596602cbb9b0021fda8aa8b0f5e2fe6c4d1fe"
+E4_OMNI_SOURCE = "scripts/e4_qwen3omni_shard.py"
+E4_OMNI_DESTINATION = "examples/voxceleb/v1/local/e4/omni_shard.py"
+E4_OMNI_FACADE = b'''"""Silent compatibility facade for ``examples/voxceleb/v1/local/e4/omni_shard.py``."""
+from __future__ import annotations
+
+from pathlib import Path
+import runpy
+
+
+if __name__ == "__main__":
+    target = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "voxceleb"
+        / "v1"
+        / "local"
+        / "e4"
+        / "omni_shard.py"
+    )
+    runpy.run_path(str(target), run_name="__main__")
+'''
 SLURM_HASHES = {
     "slurm/e4_asr_64shard.sbatch": (
         "558b0616fd99b06acb6676d07c74f120577fe200eab266e08cc28068dbfcab6b",
@@ -256,21 +300,27 @@ def _assert_legacy_index_state(
     check_missing_facade_blob: str,
     future_recipe_blob: str,
     e4_asr_facade_blob: str,
+    e4_finalize_facade_blob: str,
+    e4_omni_facade_blob: str,
 ) -> None:
     assert len({path for path, _, _, _ in index}) == len(index)
     assert all(stage == "0" and mode in {"100644", "100755"} for _, mode, _, stage in index)
 
     legacy_paths = {path for path, _, _ in legacy_triples}
-    current_paths = (
+    pre_e4_asr_paths = (
         legacy_paths
         | CONTRACT_PATHS
         | set(RECIPE_SCAFFOLD_PATH_MODES)
         | {"tools/check_missing.py"}
     )
-    forwarder_paths = current_paths | {E4_ASR_DESTINATION}
+    current_paths = pre_e4_asr_paths | {E4_ASR_DESTINATION}
+    future_paths = current_paths | {
+        E4_FINALIZE_DESTINATION,
+        E4_OMNI_DESTINATION,
+    }
     index_paths = {path for path, _, _, _ in index}
-    assert index_paths in (current_paths, forwarder_paths)
-    is_forwarder = index_paths == forwarder_paths
+    assert index_paths in (current_paths, future_paths)
+    is_future = index_paths == future_paths
 
     contracts = {
         path: (mode, oid)
@@ -300,7 +350,11 @@ def _assert_legacy_index_state(
         (path, "100755", check_missing_facade_blob)
         if path == "scripts/check_missing.py"
         else (path, "100644", e4_asr_facade_blob)
-        if is_forwarder and path == "scripts/e4_asr_shard.py"
+        if path == "scripts/e4_asr_shard.py"
+        else (path, "100644", e4_finalize_facade_blob)
+        if is_future and path == E4_FINALIZE_SOURCE
+        else (path, "100644", e4_omni_facade_blob)
+        if is_future and path == E4_OMNI_SOURCE
         else (path, mode, oid)
         for path, mode, oid in legacy_triples
     ]
@@ -316,14 +370,30 @@ def _assert_legacy_index_state(
         if path == "tools/check_missing.py"
     ]
     assert tool == [("100755", CHECK_MISSING_ORIGINAL_BLOB)]
-    destination = [
-        (mode, oid)
+    destinations = {
+        path: (mode, oid)
         for path, mode, oid, _ in index
-        if path == E4_ASR_DESTINATION
-    ]
-    assert destination == (
-        [("100644", E4_ASR_ORIGINAL_BLOB)] if is_forwarder else []
-    )
+        if path
+        in {
+            E4_ASR_DESTINATION,
+            E4_FINALIZE_DESTINATION,
+            E4_OMNI_DESTINATION,
+        }
+    }
+    expected_destinations = {
+        E4_ASR_DESTINATION: ("100644", E4_ASR_ORIGINAL_BLOB),
+    }
+    if is_future:
+        expected_destinations.update(
+            {
+                E4_FINALIZE_DESTINATION: (
+                    "100644",
+                    E4_FINALIZE_ORIGINAL_BLOB,
+                ),
+                E4_OMNI_DESTINATION: ("100644", E4_OMNI_ORIGINAL_BLOB),
+            }
+        )
+    assert destinations == expected_destinations
 
 
 def test_manifest_exact_and_matches_legacy_index() -> None:
@@ -396,6 +466,8 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
     check_missing_facade_blob = _git_blob_oid(CHECK_MISSING_FACADE)
     e4_asr_facade_blob = _git_blob_oid(E4_ASR_FACADE)
     assert e4_asr_facade_blob == "9b2219562a73a0383c73ecf4e1727d6668facfee"
+    e4_finalize_facade_blob = _git_blob_oid(E4_FINALIZE_FACADE)
+    e4_omni_facade_blob = _git_blob_oid(E4_OMNI_FACADE)
 
     _assert_legacy_index_state(
         index,
@@ -404,6 +476,8 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
         check_missing_facade_blob,
         future_recipe_blob,
         e4_asr_facade_blob,
+        e4_finalize_facade_blob,
+        e4_omni_facade_blob,
     )
 
     def with_e4_asr_components(selection: int) -> list[tuple[str, str, str, str]]:
@@ -442,20 +516,14 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
 
     synthetic_complete_forwarder = with_e4_asr_components(3)
     _assert_legacy_index_state(
-        with_e4_asr_components(0),
-        legacy_triples,
-        git_object,
-        check_missing_facade_blob,
-        future_recipe_blob,
-        e4_asr_facade_blob,
-    )
-    _assert_legacy_index_state(
         synthetic_complete_forwarder,
         legacy_triples,
         git_object,
         check_missing_facade_blob,
         future_recipe_blob,
         e4_asr_facade_blob,
+        e4_finalize_facade_blob,
+        e4_omni_facade_blob,
     )
 
     partials_rejected = 0
@@ -468,6 +536,8 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
                 check_missing_facade_blob,
                 future_recipe_blob,
                 e4_asr_facade_blob,
+                e4_finalize_facade_blob,
+                e4_omni_facade_blob,
             )
         except AssertionError:
             partials_rejected += 1
@@ -499,6 +569,8 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
             check_missing_facade_blob,
             future_recipe_blob,
             e4_asr_facade_blob,
+            e4_finalize_facade_blob,
+            e4_omni_facade_blob,
         )
     except AssertionError:
         pass
@@ -537,12 +609,189 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
                 check_missing_facade_blob,
                 future_recipe_blob,
                 e4_asr_facade_blob,
+                e4_finalize_facade_blob,
+                e4_omni_facade_blob,
             )
         except AssertionError:
             wrong_controls_rejected += 1
         else:
             raise AssertionError("wrong E4-ASR control accepted")
     assert wrong_controls_rejected == 4
+
+    try:
+        _assert_legacy_index_state(
+            with_e4_asr_components(0),
+            legacy_triples,
+            git_object,
+            check_missing_facade_blob,
+            future_recipe_blob,
+            e4_asr_facade_blob,
+            e4_finalize_facade_blob,
+            e4_omni_facade_blob,
+        )
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("former 197-entry pre-E4-ASR state accepted")
+
+    def with_e4_future_components(
+        selection: int,
+    ) -> list[tuple[str, str, str, str]]:
+        synthetic = [
+            (
+                path,
+                *(
+                    ("100644", E4_FINALIZE_ORIGINAL_BLOB)
+                    if path == E4_FINALIZE_SOURCE
+                    else ("100644", E4_OMNI_ORIGINAL_BLOB)
+                    if path == E4_OMNI_SOURCE
+                    else (mode, oid)
+                ),
+                stage,
+            )
+            for path, mode, oid, stage in index
+            if path not in {E4_FINALIZE_DESTINATION, E4_OMNI_DESTINATION}
+        ]
+        replacements: dict[str, tuple[str, str]] = {}
+        if selection & 1:
+            synthetic.append(
+                (
+                    E4_FINALIZE_DESTINATION,
+                    "100644",
+                    E4_FINALIZE_ORIGINAL_BLOB,
+                    "0",
+                )
+            )
+        if selection & 2:
+            replacements[E4_FINALIZE_SOURCE] = (
+                "100644",
+                e4_finalize_facade_blob,
+            )
+        if selection & 4:
+            synthetic.append(
+                (
+                    E4_OMNI_DESTINATION,
+                    "100644",
+                    E4_OMNI_ORIGINAL_BLOB,
+                    "0",
+                )
+            )
+        if selection & 8:
+            replacements[E4_OMNI_SOURCE] = (
+                "100644",
+                e4_omni_facade_blob,
+            )
+        return [
+            (path, *replacements.get(path, (mode, oid)), stage)
+            for path, mode, oid, stage in synthetic
+        ]
+
+    for selection in (0, 15):
+        _assert_legacy_index_state(
+            with_e4_future_components(selection),
+            legacy_triples,
+            git_object,
+            check_missing_facade_blob,
+            future_recipe_blob,
+            e4_asr_facade_blob,
+            e4_finalize_facade_blob,
+            e4_omni_facade_blob,
+        )
+
+    future_partials_rejected = 0
+    for selection in range(1, 15):
+        try:
+            _assert_legacy_index_state(
+                with_e4_future_components(selection),
+                legacy_triples,
+                git_object,
+                check_missing_facade_blob,
+                future_recipe_blob,
+                e4_asr_facade_blob,
+                e4_finalize_facade_blob,
+                e4_omni_facade_blob,
+            )
+        except AssertionError:
+            future_partials_rejected += 1
+        else:
+            raise AssertionError(f"partial future E4 state accepted: {selection}")
+    assert future_partials_rejected == 14
+
+    synthetic_complete_future = with_e4_future_components(15)
+    future_wrong_controls = tuple(
+        [
+            (
+                path,
+                *(
+                    ("100755", oid)
+                    if path == component
+                    else (mode, oid)
+                ),
+                stage,
+            )
+            for path, mode, oid, stage in synthetic_complete_future
+        ]
+        for component in (
+            E4_FINALIZE_DESTINATION,
+            E4_FINALIZE_SOURCE,
+            E4_OMNI_DESTINATION,
+            E4_OMNI_SOURCE,
+        )
+    ) + tuple(
+        [
+            (
+                path,
+                *(
+                    (mode, wrong_blob)
+                    if path == component
+                    else (mode, oid)
+                ),
+                stage,
+            )
+            for path, mode, oid, stage in synthetic_complete_future
+        ]
+        for component, wrong_blob in (
+            (E4_FINALIZE_DESTINATION, "6" * 40),
+            (E4_FINALIZE_SOURCE, "7" * 40),
+            (E4_OMNI_DESTINATION, "8" * 40),
+            (E4_OMNI_SOURCE, "9" * 40),
+        )
+    )
+    future_wrong_controls_rejected = 0
+    for control in future_wrong_controls:
+        try:
+            _assert_legacy_index_state(
+                control,
+                legacy_triples,
+                git_object,
+                check_missing_facade_blob,
+                future_recipe_blob,
+                e4_asr_facade_blob,
+                e4_finalize_facade_blob,
+                e4_omni_facade_blob,
+            )
+        except AssertionError:
+            future_wrong_controls_rejected += 1
+        else:
+            raise AssertionError("wrong future E4 component accepted")
+    assert future_wrong_controls_rejected == 8
+
+    try:
+        _assert_legacy_index_state(
+            synthetic_complete_future
+            + [("unlisted-future-control.txt", "100644", "a" * 40, "0")],
+            legacy_triples,
+            git_object,
+            check_missing_facade_blob,
+            future_recipe_blob,
+            e4_asr_facade_blob,
+            e4_finalize_facade_blob,
+            e4_omni_facade_blob,
+        )
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("unlisted future path accepted")
 
     rows = [dict(zip(SCHEMA, row, strict=True)) for row in body]
     special_callables = {
