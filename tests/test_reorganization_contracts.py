@@ -34,6 +34,13 @@ CONTRACT_PATHS = {
     "tests/contracts/reorganization_interfaces.tsv",
     "tests/test_reorganization_contracts.py",
 }
+RECIPE_SCAFFOLD_PATH_MODES = {
+    "examples/voxceleb/v1/README.md": "100644",
+    "examples/voxceleb/v1/run.sh": "100755",
+    "examples/voxceleb/v1/conf/.gitkeep": "100644",
+    "examples/voxceleb/v1/local/.gitkeep": "100644",
+    "examples/voxceleb/v1/slurm/.gitkeep": "100644",
+}
 SLURM_HASHES = {
     "slurm/e4_asr_64shard.sbatch": (
         "558b0616fd99b06acb6676d07c74f120577fe200eab266e08cc28068dbfcab6b",
@@ -183,6 +190,43 @@ def _owner(row: dict[str, str]) -> str:
     return "other"
 
 
+def _assert_legacy_index_state(
+    index: list[tuple[str, str, str, str]],
+    legacy_triples: list[tuple[str, str, str]],
+    manifest_blob: str,
+) -> None:
+    assert len({path for path, _, _, _ in index}) == len(index)
+    assert all(stage == "0" and mode in {"100644", "100755"} for _, mode, _, stage in index)
+
+    legacy_paths = {path for path, _, _ in legacy_triples}
+    extras = {path for path, _, _, _ in index} - legacy_paths
+    valid_extras = (
+        CONTRACT_PATHS,
+        CONTRACT_PATHS | set(RECIPE_SCAFFOLD_PATH_MODES),
+    )
+    assert extras in valid_extras
+
+    contracts = {
+        path: (mode, oid)
+        for path, mode, oid, _ in index
+        if path in CONTRACT_PATHS
+    }
+    assert set(contracts) == CONTRACT_PATHS
+    assert all(mode == "100644" for mode, _ in contracts.values())
+    assert contracts["tests/contracts/reorganization_interfaces.tsv"][1] == manifest_blob
+
+    if extras == valid_extras[1]:
+        scaffold_modes = {
+            path: mode
+            for path, mode, _, _ in index
+            if path in RECIPE_SCAFFOLD_PATH_MODES
+        }
+        assert scaffold_modes == RECIPE_SCAFFOLD_PATH_MODES
+
+    legacy = [(path, mode, oid) for path, mode, oid, _ in index if path not in extras]
+    assert legacy == legacy_triples
+
+
 def test_manifest_exact_and_matches_legacy_index() -> None:
     data = MANIFEST.read_bytes()
     assert len(data) == 37_815
@@ -226,16 +270,61 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
         assert len(fields) == 3
         mode, oid, stage = (field.decode("ascii") for field in fields)
         index.append((path_bytes.decode("utf-8"), mode, oid, stage))
-    assert len({path for path, _, _, _ in index}) == len(index)
-    extras = {path for path, _, _, _ in index} - set(paths)
-    assert extras == set() or extras == CONTRACT_PATHS
-    assert all(stage == "0" and mode in {"100644", "100755"} for _, mode, _, stage in index)
-    if extras:
-        contracts = {path: (mode, oid) for path, mode, oid, _ in index if path in extras}
-        assert all(mode == "100644" for mode, _ in contracts.values())
-        assert contracts["tests/contracts/reorganization_interfaces.tsv"][1] == git_object
-    legacy = [(path, mode, oid) for path, mode, oid, _ in index if path not in extras]
-    assert legacy == [(row[0], row[1], row[2]) for row in body]
+    legacy_triples = [(row[0], row[1], row[2]) for row in body]
+    _assert_legacy_index_state(index, legacy_triples, git_object)
+
+    synthetic_current = [
+        (path, mode, oid, "0") for path, mode, oid in legacy_triples
+    ] + [
+        (
+            "tests/contracts/reorganization_interfaces.tsv",
+            "100644",
+            git_object,
+            "0",
+        ),
+        ("tests/test_reorganization_contracts.py", "100644", "1" * 40, "0"),
+    ]
+    _assert_legacy_index_state(synthetic_current, legacy_triples, git_object)
+
+    scaffold_entries = [
+        (path, mode, "2" * 40, "0")
+        for path, mode in RECIPE_SCAFFOLD_PATH_MODES.items()
+    ]
+    synthetic_complete = synthetic_current + scaffold_entries
+    _assert_legacy_index_state(synthetic_complete, legacy_triples, git_object)
+
+    partials_rejected = 0
+    for selection in range(1, 1 << len(scaffold_entries)):
+        if selection == (1 << len(scaffold_entries)) - 1:
+            continue
+        partial = [
+            entry
+            for position, entry in enumerate(scaffold_entries)
+            if selection & (1 << position)
+        ]
+        try:
+            _assert_legacy_index_state(
+                synthetic_current + partial,
+                legacy_triples,
+                git_object,
+            )
+        except AssertionError:
+            partials_rejected += 1
+        else:
+            raise AssertionError(f"partial scaffold accepted: {partial}")
+    assert partials_rejected == 30
+
+    try:
+        _assert_legacy_index_state(
+            synthetic_current
+            + [("unlisted-extra-control.txt", "100644", "3" * 40, "0")],
+            legacy_triples,
+            git_object,
+        )
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("unlisted extra path accepted")
 
     rows = [dict(zip(SCHEMA, row, strict=True)) for row in body]
     special_callables = {
