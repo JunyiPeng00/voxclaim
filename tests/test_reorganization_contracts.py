@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import ast
+import csv
+import hashlib
+import io
+from pathlib import Path
+import subprocess
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = ROOT / "tests/contracts/reorganization_interfaces.tsv"
+SCHEMA = (
+    "current_path",
+    "mode",
+    "blob_oid",
+    "class",
+    "import_module",
+    "callable_or_CLI",
+    "tracked_callers",
+    "CWD_root",
+    "config_inputs",
+    "read_paths",
+    "write_paths",
+    "external_dependencies",
+    "fixed_target_owner",
+    "proposed_destination",
+    "dependency_cluster",
+    "migration_mechanism",
+    "compatibility_facade",
+    "cheap_gate",
+)
+CONTRACT_PATHS = {
+    "tests/contracts/reorganization_interfaces.tsv",
+    "tests/test_reorganization_contracts.py",
+}
+SLURM_HASHES = {
+    "slurm/e4_asr_64shard.sbatch": (
+        "558b0616fd99b06acb6676d07c74f120577fe200eab266e08cc28068dbfcab6b",
+        "1fe9c8e90c2b4845212f949acafd68822467f0bedcbc70b9af322b9fc83fafc7",
+    ),
+    "slurm/e4_finalize.sbatch": (
+        "8039d975daed02be795a2411eba5208d0ba426a9618143c021e43ffe977cd4aa",
+        "9335a862747261453d28ac45372666448df0e51bcebfc1bd7f871c1f50708971",
+    ),
+    "slurm/e4_qwen3omni_64shard.sbatch": (
+        "ae4db449ef8bb0026a5712276ea2b337c826babff72c64cdef831e6fdfa003c2",
+        "241590a6286334acac98182bce3988fce569e1f872c0145fb9feb92800991560",
+    ),
+    "slurm/e5_batch_probe.sbatch": (
+        "7582a4e775bbdbfcab9cf4effb1128bd9631d860502ccbcb2488c38ac9ea0a9b",
+        "1b7f337a0a25fe47a1591e366bd0d7bd0d85ed3a968da97df2d468a9fc5603c8",
+    ),
+    "slurm/e5_batchlr_check.sbatch": (
+        "229a59697c9a99da83b5f9c415f3bc5bc7e28a8714f52a542a6908491c477752",
+        "4c6cd32cf5a663e5d5d601c3c78b6bdd4fc210e75321f89b4836d851524369b2",
+    ),
+    "slurm/e5_final_retrain.sbatch": (
+        "2863be99f5f59c7129113c53cc970aefd1da8595da01040b5609d5a2c2459e60",
+        "4635454851c6a1c65497e03d6720b5d9673cb0460e83ebae554d6cd750658829",
+    ),
+    "slurm/e5_margin_retrain.sbatch": (
+        "d2bee120222ff979c5673275d9b08762376830532f74acaed55b046d6e9acbdc",
+        "73106b8c7768edb90cd589551de11d760a8bb2727f20c2a1e1e798a32ecfe65d",
+    ),
+    "slurm/e5_mimo_fullfast.sbatch": (
+        "ab3801c82acd79c2f4ed16fa204f9539a3e1963b31eab672617cec95c21a59cb",
+        "cc5e02f9a6c0c0bd87336b187119579aace59b5a17efb907fa6772b59e870dad",
+    ),
+    "slurm/e5_voxoeh_eval.sbatch": (
+        "de7b798a0ffd880ea26d694aa3d2ac8022869fab44cbd51f75c96f345e1e209b",
+        "89c5c0ba6e36aba10126f793cb56bb7135aa23621965a01f4d6d478d1fc39463",
+    ),
+    "slurm/encoder_probe_perlayer.sbatch": (
+        "1dfbe4776c501959a72a2d127ec423f0de3c8be15c4a519033ad5078b6e447db",
+        "fb809d432c51949f6c73d074601d67c1a22bdee24b3024c34ed0b5fa899e6dd0",
+    ),
+    "slurm/encoder_probe_retrain.sbatch": (
+        "989e5373bd07bfbd18b308a005b9d7bf6263029dc5905194fe3d21e66a689a6b",
+        "0a560ed50424fcf93a7bf3f87f92fc2cc2d7f2455b229ca792612ffa18e583e5",
+    ),
+    "slurm/extract_w2vbert.sbatch": (
+        "34370758526b279737e7176f0d5f617ae281d457e103840dbf8c9f1ddd4de249",
+        "817e7372d205529384c0b15afb40c48a7d9ea603ec94a8f48737fe2b55293e0c",
+    ),
+    "slurm/named_allutts_build_manifest.sbatch": (
+        "95fa788203faea26cb4cceb683b1f729279d506b41f4d557e361ce7e3e3bb855",
+        "25ba165380643a01981e0764815af1fc081e89ed70ee5a1b58c8965b016ff7fe",
+    ),
+    "slurm/named_allutts_extract_64shard.sbatch": (
+        "360c98966ec5ea3e9e50f3f459470cd271aff61138b506b209e88439b5f0f109",
+        "8a24cef81a4a60a36254216d1e67d4c6c2226b8ea67b1a0c97d4076ffd390fc9",
+    ),
+    "slurm/rhythm_extract_64shard.sbatch": (
+        "5d69b7bc241a95218a7629db1c25a430e48b814cbabdafb244071138b55c32fe",
+        "3fe01aa0b4474a96d2a627b5595e1b93230d79fb440994dde386a9edc5749af0",
+    ),
+}
+
+
+def _manifest_rows() -> list[dict[str, str]]:
+    with MANIFEST.open(encoding="utf-8", newline="") as stream:
+        return list(csv.DictReader(stream, delimiter="\t"))
+
+
+def _path_module(path: str) -> str:
+    module = path[:-3].replace("/", ".")
+    if module.startswith("src."):
+        module = module[4:]
+    if module.endswith(".__init__"):
+        module = module[: -len(".__init__")]
+    return module
+
+
+def _module_aliases(rows: list[dict[str, str]]) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for row in rows:
+        path = row["current_path"]
+        if not path.endswith(".py"):
+            continue
+        candidates = {_path_module(path)}
+        declared = row["import_module"]
+        if declared != "-" and declared != "spkreasoner-package":
+            candidates.add(declared)
+        if path.startswith("scripts/"):
+            candidates.add(Path(path).stem)
+        for candidate in candidates:
+            assert not candidate or candidate not in aliases or aliases[candidate] == path
+            if candidate:
+                aliases[candidate] = path
+    return aliases
+
+
+def _import_names(node: ast.Import | ast.ImportFrom, source_module: str) -> set[str]:
+    if isinstance(node, ast.Import):
+        return {alias.name for alias in node.names}
+    if node.level:
+        package = source_module if source_module.endswith(".__init__") else source_module.rpartition(".")[0]
+        parts = package.split(".") if package else []
+        keep = len(parts) - (node.level - 1)
+        anchor = ".".join(parts[: max(keep, 0)])
+        base = ".".join(part for part in (anchor, node.module or "") if part)
+    else:
+        base = node.module or ""
+    names = {base} if base else set()
+    names.update(".".join(part for part in (base, alias.name) if part) for alias in node.names)
+    return names
+
+
+def _python_import_edges(
+    rows: list[dict[str, str]],
+) -> tuple[dict[str, ast.AST], set[tuple[str, str, str]]]:
+    aliases = _module_aliases(rows)
+    trees: dict[str, ast.AST] = {}
+    edges: set[tuple[str, str, str]] = set()
+    for row in rows:
+        source = row["current_path"]
+        if not source.endswith(".py"):
+            continue
+        tree = ast.parse((ROOT / source).read_bytes(), filename=source)
+        trees[source] = tree
+        source_module = _path_module(source)
+        if source.endswith("/__init__.py"):
+            source_module += ".__init__"
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for name in _import_names(node, source_module):
+                target = aliases.get(name)
+                if target is not None and target != source:
+                    edges.add((source, target, "PY_IMPORT"))
+    return trees, edges
+
+
+def _owner(row: dict[str, str]) -> str:
+    if row["current_path"].startswith("src/spkreasoner/"):
+        return "core"
+    destination = row["proposed_destination"]
+    if destination.startswith("tools/") or row["fixed_target_owner"] == "TOOL":
+        return "tools"
+    if destination.startswith("examples/") or row["fixed_target_owner"] == "RECIPE":
+        return "recipe"
+    return "other"
+
+
+def test_manifest_exact_and_matches_legacy_index() -> None:
+    data = MANIFEST.read_bytes()
+    assert len(data) == 37_815
+    assert data.endswith(b"\n") and b"\r" not in data and b"TBD" not in data
+    assert hashlib.sha256(data).hexdigest() == (
+        "2db2722d98c96c2f03fcde9b6193fb155f7b8193ed90c8b1131c585c0d524c0f"
+    )
+    header, row_bytes = data.split(b"\n", 1)
+    header += b"\n"
+    assert len(header) == 258
+    assert hashlib.sha256(header).hexdigest() == (
+        "ae3aaaf7f204fed6a21d1b853bc13313a032c08550dd3556fb2a91049fabf227"
+    )
+    assert len(row_bytes) == 37_557
+    assert hashlib.sha256(row_bytes).hexdigest() == (
+        "d0f8d3736c118db77ee2f1e8628f8db25cf340a726b994a2a97c8432839cdb61"
+    )
+    git_object = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+    assert git_object == "a8219b05f9ec3aff1dc0e9526e3ae18786f7950f"
+
+    parsed = list(csv.reader(io.StringIO(data.decode("utf-8"), newline=""), delimiter="\t"))
+    assert tuple(parsed[0]) == SCHEMA
+    body = parsed[1:]
+    assert len(body) == 189
+    assert all(len(row) == 18 and all(field != "" for field in row) for row in body)
+    paths = [row[0] for row in body]
+    assert paths == sorted(paths) and len(set(paths)) == 189
+
+    raw_index = subprocess.run(
+        ["git", "ls-files", "--stage", "-z"],
+        cwd=ROOT,
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout
+    index: list[tuple[str, str, str, str]] = []
+    for record in raw_index.split(b"\0"):
+        if not record:
+            continue
+        metadata, path_bytes = record.split(b"\t", 1)
+        fields = metadata.split(b" ")
+        assert len(fields) == 3
+        mode, oid, stage = (field.decode("ascii") for field in fields)
+        index.append((path_bytes.decode("utf-8"), mode, oid, stage))
+    assert len({path for path, _, _, _ in index}) == len(index)
+    extras = {path for path, _, _, _ in index} - set(paths)
+    assert extras == set() or extras == CONTRACT_PATHS
+    assert all(stage == "0" and mode in {"100644", "100755"} for _, mode, _, stage in index)
+    if extras:
+        contracts = {path: (mode, oid) for path, mode, oid, _ in index if path in extras}
+        assert all(mode == "100644" for mode, _ in contracts.values())
+        assert contracts["tests/contracts/reorganization_interfaces.tsv"][1] == git_object
+    legacy = [(path, mode, oid) for path, mode, oid, _ in index if path not in extras]
+    assert legacy == [(row[0], row[1], row[2]) for row in body]
+
+    rows = [dict(zip(SCHEMA, row, strict=True)) for row in body]
+    special_callables = {
+        "pyproject.toml": ("spkreasoner-package", "build,pytest"),
+        "requirements-extra.txt": ("-", "requirements"),
+        "secrets.env.example": ("-", "env-template"),
+    }
+    for row in rows:
+        path = row["current_path"]
+        module = row["import_module"]
+        callable_value = row["callable_or_CLI"]
+        if module == "spkreasoner-package":
+            assert path == "pyproject.toml"
+        elif module != "-":
+            assert all(part.isidentifier() for part in module.split("."))
+            module_path = "src/" + module.replace(".", "/")
+            assert path in {module_path + ".py", module_path + "/__init__.py"}
+        if callable_value in {"build,pytest", "requirements", "env-template"}:
+            assert special_callables[path] == (module, callable_value)
+            continue
+        if callable_value == "-":
+            continue
+        for token in callable_value.split(";"):
+            prefix, payload = token.split(":", 1)
+            assert prefix in {"API", "MOD", "CLI", "SH", "YAML", "SBATCH", "pytest"}
+            assert payload
+            if prefix in {"API", "MOD"}:
+                assert payload == module and all(part.isidentifier() for part in payload.split("."))
+            elif prefix == "YAML":
+                assert path.endswith((".yaml", ".yml")) and payload == "path-authority"
+            else:
+                assert payload == path
+
+
+def test_python_ast_and_dependency_direction() -> None:
+    rows = _manifest_rows()
+    trees, edges = _python_import_edges(rows)
+    python_paths = {row["current_path"] for row in rows if row["current_path"].endswith(".py")}
+    assert set(trees) == python_paths
+    by_path = {row["current_path"]: row for row in rows}
+    forbidden = []
+    for source, target, _ in edges:
+        source_owner = _owner(by_path[source])
+        target_owner = _owner(by_path[target])
+        if source_owner == "core" and target_owner in {"recipe", "tools"}:
+            forbidden.append((source, target))
+        if source_owner == "tools" and target_owner == "recipe":
+            forbidden.append((source, target))
+    assert forbidden == []
+
+
+def test_live_cross_script_edges() -> None:
+    rows = _manifest_rows()
+    _, import_edges = _python_import_edges(rows)
+    script_paths = {
+        row["current_path"]
+        for row in rows
+        if row["current_path"].startswith("scripts/")
+        and row["current_path"].endswith((".py", ".sh"))
+    }
+    edges = {
+        edge for edge in import_edges if edge[0] in script_paths and edge[1] in script_paths
+    }
+    shell_paths = sorted(path for path in script_paths if path.endswith(".sh"))
+    for source in shell_paths:
+        lines = (ROOT / source).read_text(encoding="utf-8").splitlines()
+        live_text = "\n".join(
+            line for line in lines if line.strip() and not line.lstrip().startswith("#")
+        )
+        for target in script_paths:
+            if target != source and target in live_text:
+                edges.add((source, target, "COMMAND"))
+    expected = {
+        (
+            "scripts/encoder_probe_retrain_run_one_host.sh",
+            "scripts/encoder_probe_retrain_node.sh",
+            "COMMAND",
+        ),
+        (
+            "scripts/k10_fusion_refit_dispatch.py",
+            "scripts/w2vbert_allutts_rerun.py",
+            "PY_IMPORT",
+        ),
+        (
+            "scripts/k10_fusion_refit_dispatch.py",
+            "scripts/w2vbert_robustness.py",
+            "PY_IMPORT",
+        ),
+        (
+            "scripts/w2vbert_allutts_rerun.py",
+            "scripts/w2vbert_robustness.py",
+            "PY_IMPORT",
+        ),
+        (
+            "scripts/run_w2vbert_phase_a_mini.sh",
+            "scripts/w2vbert_robustness.py",
+            "COMMAND",
+        ),
+    }
+    assert edges == expected
+    assert sum(edge[2] == "COMMAND" for edge in edges) == 2
+    assert sum(edge[2] == "PY_IMPORT" for edge in edges) == 3
+
+
+def test_yaml_authority_and_slurm_pins() -> None:
+    rows = _manifest_rows()
+    yaml_paths = sorted(
+        row["current_path"]
+        for row in rows
+        if row["current_path"].endswith((".yaml", ".yml"))
+    )
+    authorities = [
+        row["current_path"] for row in rows if row["callable_or_CLI"] == "YAML:path-authority"
+    ]
+    assert yaml_paths == ["configs/paths.yaml"]
+    assert authorities == ["configs/paths.yaml"]
+
+    slurm_paths = {
+        row["current_path"] for row in rows if row["current_path"].endswith(".sbatch")
+    }
+    assert slurm_paths == set(SLURM_HASHES)
+    for path in sorted(slurm_paths):
+        lines = (ROOT / path).read_bytes().splitlines(keepends=True)
+        directive_bytes = b"".join(line for line in lines if line.startswith(b"#SBATCH"))
+        launch_bytes = b"".join(
+            line for line in lines if line.strip() and not line.lstrip().startswith(b"#")
+        )
+        assert directive_bytes
+        assert launch_bytes
+        expected_directive, expected_launch = SLURM_HASHES[path]
+        assert hashlib.sha256(directive_bytes).hexdigest() == expected_directive
+        assert hashlib.sha256(launch_bytes).hexdigest() == expected_launch
