@@ -75,6 +75,27 @@ if __name__ == "__main__":
     target = Path(__file__).resolve().parents[1] / "tools" / "check_missing.py"
     runpy.run_path(str(target), run_name="__main__")
 '''
+E4_ASR_ORIGINAL_BLOB = "a6c2099b21fd5b516e5e89dce9826006c6175f2e"
+E4_ASR_DESTINATION = "examples/voxceleb/v1/local/e4/asr_shard.py"
+E4_ASR_FACADE = b'''"""Silent compatibility facade for ``examples/voxceleb/v1/local/e4/asr_shard.py``."""
+from __future__ import annotations
+
+from pathlib import Path
+import runpy
+
+
+if __name__ == "__main__":
+    target = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "voxceleb"
+        / "v1"
+        / "local"
+        / "e4"
+        / "asr_shard.py"
+    )
+    runpy.run_path(str(target), run_name="__main__")
+'''
 SLURM_HASHES = {
     "slurm/e4_asr_64shard.sbatch": (
         "558b0616fd99b06acb6676d07c74f120577fe200eab266e08cc28068dbfcab6b",
@@ -232,18 +253,24 @@ def _assert_legacy_index_state(
     index: list[tuple[str, str, str, str]],
     legacy_triples: list[tuple[str, str, str]],
     manifest_blob: str,
-    facade_blob: str,
+    check_missing_facade_blob: str,
     future_recipe_blob: str,
+    e4_asr_facade_blob: str,
 ) -> None:
     assert len({path for path, _, _, _ in index}) == len(index)
     assert all(stage == "0" and mode in {"100644", "100755"} for _, mode, _, stage in index)
 
     legacy_paths = {path for path, _, _ in legacy_triples}
-    current_paths = legacy_paths | CONTRACT_PATHS | set(RECIPE_SCAFFOLD_PATH_MODES)
-    leaf_paths = current_paths | {"tools/check_missing.py"}
+    current_paths = (
+        legacy_paths
+        | CONTRACT_PATHS
+        | set(RECIPE_SCAFFOLD_PATH_MODES)
+        | {"tools/check_missing.py"}
+    )
+    forwarder_paths = current_paths | {E4_ASR_DESTINATION}
     index_paths = {path for path, _, _, _ in index}
-    assert index_paths in (current_paths, leaf_paths)
-    is_leaf = index_paths == leaf_paths
+    assert index_paths in (current_paths, forwarder_paths)
+    is_forwarder = index_paths == forwarder_paths
 
     contracts = {
         path: (mode, oid)
@@ -260,36 +287,43 @@ def _assert_legacy_index_state(
         if path in RECIPE_SCAFFOLD_PATH_MODES
     }
     expected_scaffold = dict(RECIPE_SCAFFOLD_TRIPLES)
-    if is_leaf:
-        expected_scaffold["examples/voxceleb/v1/run.sh"] = (
-            "100755",
-            future_recipe_blob,
-        )
+    expected_scaffold["examples/voxceleb/v1/run.sh"] = (
+        "100755",
+        future_recipe_blob,
+    )
     assert scaffold == expected_scaffold
     assert {path: mode for path, (mode, _) in scaffold.items()} == (
         RECIPE_SCAFFOLD_PATH_MODES
     )
 
-    expected_legacy = list(legacy_triples)
-    if is_leaf:
-        expected_legacy = [
-            (path, "100755", facade_blob)
-            if path == "scripts/check_missing.py"
-            else (path, mode, oid)
-            for path, mode, oid in expected_legacy
-        ]
-        tool = [
-            (mode, oid)
-            for path, mode, oid, _ in index
-            if path == "tools/check_missing.py"
-        ]
-        assert tool == [("100755", CHECK_MISSING_ORIGINAL_BLOB)]
+    expected_legacy = [
+        (path, "100755", check_missing_facade_blob)
+        if path == "scripts/check_missing.py"
+        else (path, "100644", e4_asr_facade_blob)
+        if is_forwarder and path == "scripts/e4_asr_shard.py"
+        else (path, mode, oid)
+        for path, mode, oid in legacy_triples
+    ]
     legacy = [
         (path, mode, oid)
         for path, mode, oid, _ in index
         if path in legacy_paths
     ]
     assert legacy == expected_legacy
+    tool = [
+        (mode, oid)
+        for path, mode, oid, _ in index
+        if path == "tools/check_missing.py"
+    ]
+    assert tool == [("100755", CHECK_MISSING_ORIGINAL_BLOB)]
+    destination = [
+        (mode, oid)
+        for path, mode, oid, _ in index
+        if path == E4_ASR_DESTINATION
+    ]
+    assert destination == (
+        [("100644", E4_ASR_ORIGINAL_BLOB)] if is_forwarder else []
+    )
 
 
 def test_manifest_exact_and_matches_legacy_index() -> None:
@@ -359,128 +393,136 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
     assert future_recipe.count(new_recipe_token) == 2
     assert future_recipe.replace(new_recipe_token, old_recipe_token) == current_recipe
     future_recipe_blob = _git_blob_oid(future_recipe)
-    facade_blob = _git_blob_oid(CHECK_MISSING_FACADE)
+    check_missing_facade_blob = _git_blob_oid(CHECK_MISSING_FACADE)
+    e4_asr_facade_blob = _git_blob_oid(E4_ASR_FACADE)
+    assert e4_asr_facade_blob == "9b2219562a73a0383c73ecf4e1727d6668facfee"
 
     _assert_legacy_index_state(
         index,
         legacy_triples,
         git_object,
-        facade_blob,
+        check_missing_facade_blob,
         future_recipe_blob,
+        e4_asr_facade_blob,
     )
 
-    def with_leaf_components(selection: int) -> list[tuple[str, str, str, str]]:
-        synthetic = [
-            (
-                path,
-                *(
-                    ("100755", CHECK_MISSING_ORIGINAL_BLOB)
-                    if path == "scripts/check_missing.py"
-                    else RECIPE_SCAFFOLD_TRIPLES["examples/voxceleb/v1/run.sh"]
-                    if path == "examples/voxceleb/v1/run.sh"
-                    else (mode, oid)
-                ),
-                stage,
-            )
-            for path, mode, oid, stage in index
-            if path != "tools/check_missing.py"
-        ]
+    def with_e4_asr_components(selection: int) -> list[tuple[str, str, str, str]]:
+        synthetic = list(index)
         replacements: dict[str, tuple[str, str]] = {}
         if selection & 1:
             synthetic.append(
                 (
-                    "tools/check_missing.py",
-                    "100755",
-                    CHECK_MISSING_ORIGINAL_BLOB,
+                    E4_ASR_DESTINATION,
+                    "100644",
+                    E4_ASR_ORIGINAL_BLOB,
                     "0",
                 )
             )
         if selection & 2:
-            replacements["scripts/check_missing.py"] = ("100755", facade_blob)
-        if selection & 4:
-            replacements["examples/voxceleb/v1/run.sh"] = (
-                "100755",
-                future_recipe_blob,
+            replacements["scripts/e4_asr_shard.py"] = (
+                "100644",
+                e4_asr_facade_blob,
             )
         return [
             (path, *replacements.get(path, (mode, oid)), stage)
             for path, mode, oid, stage in synthetic
         ]
 
-    synthetic_complete_leaf = with_leaf_components(7)
+    synthetic_complete_forwarder = with_e4_asr_components(3)
     _assert_legacy_index_state(
-        synthetic_complete_leaf,
+        synthetic_complete_forwarder,
         legacy_triples,
         git_object,
-        facade_blob,
+        check_missing_facade_blob,
         future_recipe_blob,
+        e4_asr_facade_blob,
     )
 
     partials_rejected = 0
-    for selection in range(1, 7):
+    for selection in (1, 2):
         try:
             _assert_legacy_index_state(
-                with_leaf_components(selection),
+                with_e4_asr_components(selection),
                 legacy_triples,
                 git_object,
-                facade_blob,
+                check_missing_facade_blob,
                 future_recipe_blob,
+                e4_asr_facade_blob,
             )
         except AssertionError:
             partials_rejected += 1
         else:
-            raise AssertionError(f"partial check-missing leaf accepted: {selection}")
-    assert partials_rejected == 6
+            raise AssertionError(f"partial E4-ASR forwarder accepted: {selection}")
+    assert partials_rejected == 2
 
     try:
         _assert_legacy_index_state(
             [
-                (path, "100644", oid, stage)
-                if path == "tools/check_missing.py"
-                else (path, mode, oid, stage)
-                for path, mode, oid, stage in synthetic_complete_leaf
+                (
+                    path,
+                    *(
+                        ("100755", CHECK_MISSING_ORIGINAL_BLOB)
+                        if path == "scripts/check_missing.py"
+                        else RECIPE_SCAFFOLD_TRIPLES[
+                            "examples/voxceleb/v1/run.sh"
+                        ]
+                        if path == "examples/voxceleb/v1/run.sh"
+                        else (mode, oid)
+                    ),
+                    stage,
+                )
+                for path, mode, oid, stage in index
+                if path != "tools/check_missing.py"
             ],
             legacy_triples,
             git_object,
-            facade_blob,
+            check_missing_facade_blob,
             future_recipe_blob,
+            e4_asr_facade_blob,
         )
     except AssertionError:
         pass
     else:
-        raise AssertionError("wrong tool mode accepted")
+        raise AssertionError("former 196-entry pre-tool state accepted")
 
-    try:
-        _assert_legacy_index_state(
-            [
-                (path, mode, "3" * 40, stage)
-                if path == "scripts/check_missing.py"
-                else (path, mode, oid, stage)
-                for path, mode, oid, stage in synthetic_complete_leaf
-            ],
-            legacy_triples,
-            git_object,
-            facade_blob,
-            future_recipe_blob,
-        )
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("wrong facade blob accepted")
-
-    try:
-        _assert_legacy_index_state(
-            synthetic_complete_leaf
-            + [("unlisted-extra-control.txt", "100644", "4" * 40, "0")],
-            legacy_triples,
-            git_object,
-            facade_blob,
-            future_recipe_blob,
-        )
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("unlisted extra path accepted")
+    wrong_controls_rejected = 0
+    wrong_controls = (
+        [
+            (path, "100755", oid, stage)
+            if path == E4_ASR_DESTINATION
+            else (path, mode, oid, stage)
+            for path, mode, oid, stage in synthetic_complete_forwarder
+        ],
+        [
+            (path, mode, "3" * 40, stage)
+            if path == "scripts/e4_asr_shard.py"
+            else (path, mode, oid, stage)
+            for path, mode, oid, stage in synthetic_complete_forwarder
+        ],
+        [
+            (path, mode, "4" * 40, stage)
+            if path == E4_ASR_DESTINATION
+            else (path, mode, oid, stage)
+            for path, mode, oid, stage in synthetic_complete_forwarder
+        ],
+        synthetic_complete_forwarder
+        + [("unlisted-extra-control.txt", "100644", "5" * 40, "0")],
+    )
+    for control in wrong_controls:
+        try:
+            _assert_legacy_index_state(
+                control,
+                legacy_triples,
+                git_object,
+                check_missing_facade_blob,
+                future_recipe_blob,
+                e4_asr_facade_blob,
+            )
+        except AssertionError:
+            wrong_controls_rejected += 1
+        else:
+            raise AssertionError("wrong E4-ASR control accepted")
+    assert wrong_controls_rejected == 4
 
     rows = [dict(zip(SCHEMA, row, strict=True)) for row in body]
     special_callables = {
