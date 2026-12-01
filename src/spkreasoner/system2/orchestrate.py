@@ -23,13 +23,35 @@ from .data import DEFAULT_MAIN_REPO, DEFAULT_OUT_DIR, SEED, SubstratePaths, iter
 from .metrics import metric_block
 from .planner import parse_planner_actions
 from .schema import TRACE_SCHEMA_VERSION, decision_payload
+from .trace_ops import (
+    NUMBER_RE,
+    ORCH_REPORT,
+    ORCH_SHARD_DIR,
+    ORCH_TRACES,
+    PERCEPTUAL_CLAIM_RE,
+    SPEAKER_ID_RE,
+    calibrated_decisive_tier,
+    conflict_flag,
+    decisive_tier,
+    evidence_by_tier,
+    expected_numbers_for_trace,
+    expected_speaker_ids_for_trace,
+    faithfulness_check,
+    format_float,
+    fuse_evidence,
+    llrs_from_evidence,
+    load_b1_trace_index,
+    load_b1_traces,
+    load_calibration,
+    normalize_speaker_id,
+    number_allowed,
+    parse_float,
+    rendered_report,
+    text_numbers,
+)
 from .verifier import verify_trace
 
 SCHEMA = "spkreasoner.system2.orchestration.v1"
-ORCH_REPORT = "report_orch.md"
-ORCH_METRICS = "metrics_orch.json"
-ORCH_TRACES = "orch_traces.jsonl"
-ORCH_SHARD_DIR = "orch_shards"
 QWEN3_OMNI_PATH = Path(
     "/pfs/lustrep1/scratch/project_465002316/junyi/spktag/voxprofile/models/hf/Qwen/Qwen3-Omni-30B-A3B-Instruct"
 )
@@ -43,50 +65,8 @@ VOX1_LMDB = Path(
     )
 )
 
-NUMBER_RE = re.compile(r"(?<![A-Za-z_/0-9])[-+]?(?:\d+\.\d+|\d+)(?:[eE][-+]?\d+)?(?![A-Za-z_/0-9])")
-SPEAKER_ID_RE = re.compile(r"\b(?:[A-Za-z]*celeb\d+/)?id\d+\b", re.IGNORECASE)
-PERCEPTUAL_CLAIM_RE = re.compile(
-    r"("
-    r"\b(?:they|these|the|both)?\s*(?:voices?|speakers?)\s+sound(?:s|ed)?\s+"
-    r"(?:alike|similar|different|same|close|like)\b"
-    r"|\b(?:sound|sounds|sounded)\s+(?:alike|similar|different|same)\b"
-    r"|\bi\s+(?:hear|heard|listen|listened|perceive|perceived)\b"
-    r"|\bby ear\b"
-    r"|\bbased on (?:the )?(?:audio|sound|hearing|listening)\b"
-    r"|\bauditory impression\b"
-    r"|\bperceptual(?:ly)?\b"
-    r")",
-    re.IGNORECASE,
-)
 
-
-def format_float(value: Any, places: int = 6) -> str:
-    return f"{float(value):.{places}f}"
-
-
-def parse_float(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def load_calibration(out_dir: Path) -> CalibrationBundle:
-    cal_path = out_dir / "calibration" / "calibration.json"
-    return CalibrationBundle.from_json(json.loads(cal_path.read_text(encoding="utf-8")))
-
-
-def load_b1_trace_index(out_dir: Path) -> dict[str, dict[str, Any]]:
-    traces: dict[str, dict[str, Any]] = {}
-    for row in iter_jsonl(out_dir / "b1_traces_full.jsonl"):
-        trial_id = str((row.get("claim") or {}).get("trial_id"))
-        if trial_id:
-            traces[trial_id] = row
-    return traces
-
-
-def load_b1_traces(out_dir: Path) -> list[dict[str, Any]]:
-    return list(iter_jsonl(out_dir / "b1_traces_full.jsonl"))
+ORCH_METRICS = "metrics_orch.json"
 
 
 def require_b1_green(out_dir: Path) -> dict[str, Any]:
@@ -114,20 +94,6 @@ def trace_row(trace: Mapping[str, Any]) -> dict[str, Any]:
         "label": int(claim.get("label", 0)),
         "hard_same_gender_accent": bool(claim.get("hard_same_gender_accent", False)),
     }
-
-
-def evidence_by_tier(trace: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    return {str(item["tier"]): copy.deepcopy(dict(item)) for item in trace.get("evidence") or []}
-
-
-def llrs_from_evidence(evidence: Iterable[Mapping[str, Any]]) -> dict[str, np.ndarray]:
-    return {str(item["tier"]): np.asarray([float(item["log_lr"])], dtype=np.float64) for item in evidence}
-
-
-def fuse_evidence(calibration: CalibrationBundle, evidence: list[dict[str, Any]], tiers: list[str]) -> float:
-    if not tiers:
-        return 0.0
-    return float(calibration.fuse(llrs_from_evidence(evidence), tuple(tiers))[0])
 
 
 def confidence_correct_step(step_fusions: list[dict[str, Any]], label: int) -> int | None:
@@ -271,147 +237,6 @@ def parse_planner_note(raw_response: str) -> dict[str, Any]:
         if isinstance(value, dict):
             return {"parse_mode": "json", "planner_note": str(value.get("planner_note") or "").strip(), "object": value}
     return {"parse_mode": "raw", "planner_note": stripped}
-
-
-def normalize_speaker_id(value: str) -> str:
-    match = re.search(r"\bid\d+\b", str(value), re.IGNORECASE)
-    return match.group(0).lower() if match else ""
-
-
-def text_numbers(text: str) -> list[float]:
-    values = []
-    for match in NUMBER_RE.finditer(text):
-        try:
-            values.append(float(match.group(0)))
-        except ValueError:
-            pass
-    return values
-
-
-def number_allowed(value: float, allowed: list[float], tol: float = 1e-3) -> bool:
-    return any(abs(float(value) - float(item)) <= tol for item in allowed)
-
-
-def expected_numbers_for_trace(trace: Mapping[str, Any], step_fusions: Iterable[Mapping[str, Any]]) -> list[float]:
-    values = [float((trace.get("decision") or {}).get("log_lr", 0.0))]
-    for item in trace.get("evidence") or []:
-        values.extend([float(item.get("score", 0.0)), float(item.get("log_lr", 0.0))])
-        item_values = item.get("values") or {}
-        if "residual_score" in item_values:
-            values.append(float(item_values["residual_score"]))
-        for key in ("enroll_exemplar", "test_exemplar"):
-            exemplar = item_values.get(key) or {}
-            if "nearest_residual_cosine" in exemplar:
-                values.append(float(exemplar["nearest_residual_cosine"]))
-    for step in step_fusions:
-        values.append(float(step["log_lr"]))
-        values.append(float(step["tiers_revealed"]))
-    return values
-
-
-def expected_speaker_ids_for_trace(trace: Mapping[str, Any]) -> set[str]:
-    out: set[str] = set()
-    for item in trace.get("evidence") or []:
-        values = item.get("values") or {}
-        for key in ("enroll_exemplar", "test_exemplar"):
-            speaker = normalize_speaker_id(str((values.get(key) or {}).get("nearest_speaker") or ""))
-            if speaker:
-                out.add(speaker)
-    return out
-
-
-def rendered_report(
-    row: Mapping[str, Any],
-    trace: Mapping[str, Any],
-    actions: list[dict[str, Any]],
-    step_fusions: list[dict[str, Any]],
-    planner_note: str,
-) -> str:
-    plan = trace.get("plan") or {}
-    decision = trace.get("decision") or {}
-    revealed = list(plan.get("revealed_tiers") or [])
-    path = " -> ".join(f"compare_{tier}" for tier in revealed)
-    conflict = bool(plan.get("conflict_flag"))
-    lines = [
-        f"Investigation path: {path}.",
-    ]
-    if planner_note:
-        lines.append(f"Planner note: {planner_note.strip()}")
-    tier_bits = []
-    for item in trace.get("evidence") or []:
-        tier_bits.append(f"{item['tier']} score {format_float(item['score'])}, log-LR {format_float(item['log_lr'])}")
-    lines.append("Revealed tool values: " + "; ".join(tier_bits) + ".")
-    if conflict:
-        lines.append("Conflict flag: named tiers and residual tier lean in opposite directions.")
-    t3_items = [item for item in trace.get("evidence") or [] if item.get("tier") == "T3"]
-    if t3_items:
-        values = t3_items[0].get("values") or {}
-        enroll_ex = values.get("enroll_exemplar") or {}
-        test_ex = values.get("test_exemplar") or {}
-        lines.append(
-            "T3 residual exemplar anchors: "
-            f"enroll {enroll_ex.get('nearest_speaker', '')} cosine {format_float(enroll_ex.get('nearest_residual_cosine', 0.0))}; "
-            f"test {test_ex.get('nearest_speaker', '')} cosine {format_float(test_ex.get('nearest_residual_cosine', 0.0))}."
-        )
-    decisive = decisive_tier(trace)
-    lines.append(
-        f"Final calibrated fusion over revealed tiers ({mask_id(tuple(revealed))}) gives {decision.get('label')} "
-        f"with {decision.get('strength')} strength at fused log-LR {format_float(decision.get('log_lr', 0.0))}; "
-        f"decisive tier by absolute revealed log-LR is {decisive}."
-    )
-    if step_fusions:
-        steps = ", ".join(f"{step['tiers_revealed']} tiers: {format_float(step['log_lr'])}" for step in step_fusions)
-        lines.append(f"Stepwise fused log-LR: {steps}.")
-    return " ".join(line for line in lines if line.strip())
-
-
-def decisive_tier(trace: Mapping[str, Any]) -> str:
-    evidence = trace.get("evidence") or []
-    if not evidence:
-        return ""
-    return str(max(evidence, key=lambda item: abs(float(item.get("log_lr", 0.0))))["tier"])
-
-
-def faithfulness_check(
-    report: str,
-    trace: Mapping[str, Any],
-    step_fusions: list[dict[str, Any]],
-    *,
-    action_legal: bool,
-) -> dict[str, Any]:
-    failures: list[str] = []
-    details: dict[str, Any] = {}
-    verify = trace.get("verify") or {}
-    if not bool(verify.get("accepted")):
-        failures.append("fusion_head_mismatch")
-    decision = trace.get("decision") or {}
-    if str(decision.get("label")) != binary_label(float(decision.get("log_lr", 0.0))):
-        failures.append("verdict_mismatch")
-    if PERCEPTUAL_CLAIM_RE.search(report):
-        failures.append("perceptual_audio_claim")
-        details["perceptual_match"] = PERCEPTUAL_CLAIM_RE.search(report).group(0)
-    allowed_numbers = expected_numbers_for_trace(trace, step_fusions)
-    bad_numbers = [value for value in text_numbers(report) if not number_allowed(value, allowed_numbers)]
-    if bad_numbers:
-        failures.append("fabricated_or_mismatched_number")
-        details["bad_numbers"] = bad_numbers[:20]
-    allowed_ids = expected_speaker_ids_for_trace(trace)
-    cited_ids = {normalize_speaker_id(match.group(0)) for match in SPEAKER_ID_RE.finditer(report)}
-    bad_ids = sorted(item for item in cited_ids if item and item not in allowed_ids)
-    if bad_ids:
-        failures.append("fabricated_exemplar_id")
-        details["bad_exemplar_ids"] = bad_ids
-    if not action_legal:
-        failures.append("illegal_action")
-    revealed = list((trace.get("plan") or {}).get("revealed_tiers") or [])
-    evidence_tiers = [str(item.get("tier")) for item in trace.get("evidence") or []]
-    if evidence_tiers != revealed:
-        failures.append("evidence_plan_order_mismatch")
-    try:
-        mask_id(tuple(revealed))
-    except ValueError:
-        failures.append("empty_revealed_tiers")
-    return {"passed": not failures, "failures": sorted(set(failures)), "details": details}
 
 
 class Policy(Protocol):
@@ -792,16 +617,6 @@ class QwenPolicy:
         }
 
 
-def conflict_flag(revealed: list[dict[str, Any]]) -> bool:
-    by_tier = {str(item["tier"]): float(item["log_lr"]) for item in revealed}
-    if not all(tier in by_tier for tier in TIERS):
-        return False
-    named = [by_tier["T1"], by_tier["T2"]]
-    if not (all(value >= 0.0 for value in named) or all(value < 0.0 for value in named)):
-        return False
-    return (named[0] >= 0.0) != (by_tier["T3"] >= 0.0)
-
-
 def legalize_action(action: str, revealed: list[str], remaining: list[str]) -> tuple[str, bool, str | None]:
     if action == "STOP":
         if revealed:
@@ -852,7 +667,7 @@ def build_trace(
             "revealed_tiers": list(revealed_tiers),
             "budget": int(budget),
             "actions": actions,
-            "conflict_flag": conflict_flag(revealed),
+            "conflict_flag": conflict_flag(revealed, calibration=calibration),
         },
         "evidence": copy.deepcopy(revealed),
         "decision": decision_payload(final_log_lr, calibration.fusion_heads[key].head_id),
@@ -952,7 +767,7 @@ def run_trial(
 
     trace = build_trace(row, full_trace, revealed, revealed_tiers, calibration, policy, actions, budget)
     planner_note, note_meta = policy.planner_note(row, trace, actions)
-    report = rendered_report(row, trace, actions, step_fusions, planner_note)
+    report = rendered_report(row, trace, actions, step_fusions, planner_note, calibration=calibration)
     faithfulness = faithfulness_check(report, trace, step_fusions, action_legal=action_legal)
     decision = trace["decision"]
     label = int(row["label"])
@@ -1167,7 +982,12 @@ def run_llm_arm(args: argparse.Namespace, *, audio_on: bool) -> int:
     if args.task_id is not None and args.num_tasks is not None:
         subset = [row for idx, row in enumerate(subset) if idx % int(args.num_tasks) == int(args.task_id)]
     preflight = model_preflight(Path(args.model_path))
-    write_json(out_dir / "orch_qwen_preflight.json", preflight)
+    preflight_name = (
+        f"orch_qwen_preflight.shard{args.task_id}.json"
+        if args.task_id is not None
+        else "orch_qwen_preflight.json"
+    )
+    write_json(out_dir / preflight_name, preflight)
     if preflight.get("status") == "compute_unavailable_no_cuda" and not args.allow_cpu:
         print(
             json.dumps(
@@ -1292,19 +1112,24 @@ def write_jsonl_append(path: Path, row: dict[str, Any]) -> None:
 
 def load_arm_rows(out_dir: Path, arm: str, num_tasks: int | None = None) -> list[dict[str, Any]]:
     shard_dir = out_dir / ORCH_SHARD_DIR
-    rows: list[dict[str, Any]] = []
+    rows_by_id: dict[str, dict[str, Any]] = {}
     if num_tasks is None:
-        path = shard_dir / f"{arm}.jsonl"
-        if path.exists():
-            rows.extend(load_jsonl(path))
-        for path in sorted(shard_dir.glob(f"{arm}.shard*.jsonl")):
-            rows.extend(load_jsonl(path))
-        return rows
-    for task_id in range(num_tasks):
-        path = shard_dir / f"{arm}.shard{task_id}.jsonl"
-        if path.exists():
-            rows.extend(load_jsonl(path))
-    return rows
+        paths: list[Path] = []
+        single = shard_dir / f"{arm}.jsonl"
+        if single.exists():
+            paths.append(single)
+        paths.extend(sorted(shard_dir.glob(f"{arm}.shard*.jsonl")))
+    else:
+        paths = [
+            shard_dir / f"{arm}.shard{task_id}.jsonl"
+            for task_id in range(num_tasks)
+            if (shard_dir / f"{arm}.shard{task_id}.jsonl").exists()
+        ]
+    for path in paths:
+        for idx, row in enumerate(load_jsonl(path)):
+            key = str(row.get("trial_id", f"{path.name}:{idx}"))
+            rows_by_id[key] = row
+    return list(rows_by_id.values())
 
 
 def model_preflight(model_path: Path = QWEN3_OMNI_PATH) -> dict[str, Any]:

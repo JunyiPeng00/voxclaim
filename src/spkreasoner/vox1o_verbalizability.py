@@ -484,10 +484,7 @@ def fit_named_basis_from_task_a(paths: dict[str, Any], out_dir: Path) -> dict[st
     return {"embedding_mean": emb_mean, "basis": basis, "rank": rank}
 
 
-def residualize(emb: np.ndarray, fit: dict[str, Any]) -> np.ndarray:
-    centered = emb - fit["embedding_mean"]
-    basis = fit["basis"]
-    return centered - (centered @ basis) @ basis.T
+from spkreasoner.core.residual import residualize
 
 
 def score_all(paths: dict[str, Any], cache_dir: Path, out_dir: Path) -> dict[str, Any]:

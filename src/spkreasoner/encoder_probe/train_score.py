@@ -844,7 +844,7 @@ def train_phase2(args: argparse.Namespace) -> int:
                         "elapsed_seconds": time.time() - started,
                     }
                     with metrics_path.open("a", encoding="utf-8") as handle:
-                        handle.write(str(row) + "\n")
+                        handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
                     print(row, flush=True)
                 if step >= int(args.max_steps):
                     break

@@ -14,10 +14,12 @@ import numpy as np
 from .calibration import CalibrationBundle
 from .core import TIERS, binary_label, mask_id
 from .data import SEED, SubstratePaths, load_jsonl, write_json
-from .orchestrate import (
+from .trace_ops import (
     ORCH_REPORT,
     ORCH_TRACES,
     PERCEPTUAL_CLAIM_RE,
+    calibrated_decisive_tier,
+    conflict_flag,
     decisive_tier,
     evidence_by_tier,
     expected_numbers_for_trace,
@@ -132,9 +134,20 @@ def actions_for_row(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [dict(action) for action in actions if isinstance(action, Mapping)]
 
 
-def deterministic_template(row: Mapping[str, Any]) -> str:
+def deterministic_template(
+    row: Mapping[str, Any],
+    *,
+    calibration: CalibrationBundle | None = None,
+) -> str:
     trace = row.get("trace") or {}
-    return rendered_report(row, trace, actions_for_row(row), list(row.get("step_fusions") or []), "")
+    return rendered_report(
+        row,
+        trace,
+        actions_for_row(row),
+        list(row.get("step_fusions") or []),
+        "",
+        calibration=calibration,
+    )
 
 
 def canonical_number(value: float, allowed_numbers: list[float]) -> str | None:
@@ -221,26 +234,6 @@ def grounded_content_delta(
     }
 
 
-def calibrated_decisive_tier(trace: Mapping[str, Any], calibration: CalibrationBundle | None) -> str:
-    if calibration is None:
-        return decisive_tier(trace)
-    evidence = evidence_by_tier(trace)
-    revealed = tuple(str(item.get("tier")) for item in trace.get("evidence") or [])
-    if not revealed:
-        return ""
-    try:
-        head = calibration.fusion_heads[mask_id(revealed)]
-    except (KeyError, ValueError):
-        return decisive_tier(trace)
-    contributions: list[tuple[str, float]] = []
-    for tier, coef in zip(head.tiers, head.coef):
-        if tier in evidence:
-            contributions.append((tier, abs(float(coef) * float(evidence[tier].get("log_lr", 0.0)))))
-    if not contributions:
-        return decisive_tier(trace)
-    return max(contributions, key=lambda item: item[1])[0]
-
-
 def stated_decisive_tier(text: str) -> str:
     for pattern in DECISIVE_TIER_PATTERNS:
         match = pattern.search(text)
@@ -289,7 +282,7 @@ def evaluate_trace_row(
     trace = row.get("trace") or {}
     step_fusions = list(row.get("step_fusions") or [])
     text = narration_text(row)
-    template = deterministic_template(row)
+    template = deterministic_template(row, calibration=calibration)
     action_legal = bool(row.get("actions_legal", False))
     if trace:
         faithfulness = faithfulness_check(text, trace, step_fusions, action_legal=action_legal)

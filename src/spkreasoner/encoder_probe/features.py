@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+from spkreasoner.io import atomic_torch_save, safe_torch_load
 import torch
 
 
@@ -43,13 +43,16 @@ def save_feature_shard(
     }
     if sequences is not None:
         payload["sequences"] = [sequence.cpu() for sequence in sequences]
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, tmp)
-    tmp.replace(path)
+    atomic_torch_save(path, payload)
 
 
-def load_feature_shard(path: Path, map_location: str = "cpu") -> dict[str, Any]:
-    return torch.load(path, map_location=map_location)
+def load_feature_shard(
+    path: Path,
+    map_location: str = "cpu",
+    *,
+    weights_only: bool = True,
+) -> dict[str, Any]:
+    return safe_torch_load(path, map_location=map_location, weights_only=weights_only)
 
 
 def find_shards(out_dir: Path, encoder: str, split: str) -> list[Path]:

@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from spkreasoner.vox1o_verbalizability import residualize
+from spkreasoner.core.residual import residualize
 
 from .calibration import CalibrationBundle, fit_bundle
 from .core import TIERS, mask_id

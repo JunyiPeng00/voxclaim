@@ -11,10 +11,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-import lmdb
 import numpy as np
-import parselmouth
-import soundfile as sf
+try:
+    import lmdb
+except ImportError:
+    lmdb = None  # type: ignore[assignment]
+try:
+    import parselmouth
+except ImportError:
+    parselmouth = None  # type: ignore[assignment]
+try:
+    import soundfile as sf
+except ImportError:
+    sf = None  # type: ignore[assignment]
 
 from .io import iter_jsonl, load_jsonl, write_json, write_jsonl
 from .paths import load_paths
@@ -1029,26 +1038,34 @@ def merge_shards(out_dir: Path = RHYTHM_OUT_DIR, num_nodes: int = 64) -> dict[st
     duplicates: list[str] = []
     missing_shards: list[int] = []
     for node_index in range(num_nodes):
-        path = out_dir / "cache" / f"rhythm.shard{node_index}.jsonl"
-        if not path.exists():
+        canonical = out_dir / "cache" / f"rhythm.shard{node_index}.jsonl"
+        worker_paths = sorted((out_dir / "cache").glob(f"rhythm.shard{node_index}.worker*.jsonl"))
+        if canonical.exists():
+            paths_for_node = [canonical]
+        elif worker_paths:
+            paths_for_node = worker_paths
+        else:
             missing_shards.append(node_index)
             continue
         node_count = 0
-        count = 0
         expected_shard = {str(row["utt_id"]) for row in shard_records(records, node_index, num_nodes)}
         seen_shard: set[str] = set()
-        for row in iter_jsonl(path):
-            count += 1
-            utt_id = str(row["utt_id"])
-            seen_shard.add(utt_id)
-            if utt_id in rows_by_utt:
-                duplicates.append(utt_id)
-            rows_by_utt[utt_id] = row
+        for path in paths_for_node:
+            count = 0
+            for row in iter_jsonl(path):
+                count += 1
+                utt_id = str(row["utt_id"])
+                seen_shard.add(utt_id)
+                if utt_id in rows_by_utt:
+                    duplicates.append(utt_id)
+                rows_by_utt[utt_id] = row
+            node_count += count
+            shard_file_counts[path.name] = count
         wrong_shard = sorted(seen_shard - expected_shard)
         if wrong_shard:
-            raise RuntimeError(f"{path} contains {len(wrong_shard)} rows outside shard {node_index}/{num_nodes}; first={wrong_shard[:5]}")
-        node_count += count
-        shard_file_counts[path.name] = count
+            raise RuntimeError(
+                f"shard {node_index}/{num_nodes} contains {len(wrong_shard)} rows outside expected shard; first={wrong_shard[:5]}"
+            )
         shard_counts[str(node_index)] = node_count
     if missing_shards:
         raise FileNotFoundError(f"missing canonical shard files: {missing_shards}")
