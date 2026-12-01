@@ -6,15 +6,38 @@ from typing import Any, Mapping
 
 from .core import TIERS
 
-ACTION_RE = re.compile(r"\{[^{}]*\"(?:action|tool|name)\"[^{}]*\}", re.DOTALL)
 FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+_ALLOWED_REVEAL_VERBS = {"reveal", "query", "call", "invoke"}
+
+
+def _iter_json_values(text: str) -> list[Any]:
+    decoder = json.JSONDecoder()
+    values: list[Any] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if ch in "{[":
+            try:
+                value, end = decoder.raw_decode(text, idx)
+                values.append(value)
+                idx = end
+                continue
+            except json.JSONDecodeError:
+                pass
+        idx += 1
+    return values
 
 
 def parse_planner_actions(text: str) -> list[str]:
-    """Parse schema-ish planner output into reveal/STOP actions.
+    """Parse planner output into canonical reveal/STOP actions.
 
-    Accepted JSON forms include {"action": "reveal", "tier": "T3"},
-    {"tool": "compare_T2"}, {"name": "STOP"}, or lists of those objects.
+    Accepted JSON forms include:
+    - {"action": "reveal", "tier": "T3"}
+    - {"action": "reveal", "arguments": {"tier": "T3"}}
+    - {"tool": "compare_T2"}
+    - {"name": "STOP"}
+    - lists of those objects (raw or inside markdown fences).
     """
 
     actions: list[str] = []
@@ -33,25 +56,25 @@ def parse_planner_actions(text: str) -> list[str]:
             actions.append("STOP")
             return
         if raw.startswith("compare_"):
-            tier = raw.split("_", 1)[1]
-        if raw.lower() == "reveal" and tier:
-            pass
-        if tier in TIERS:
-            actions.append(f"compare_{tier}")
-            return
+            parsed_tier = raw.split("_", 1)[1]
+            if parsed_tier in TIERS:
+                actions.append(f"compare_{parsed_tier}")
+                return
+            raise ValueError(f"unknown compare tier in planner action: {payload!r}")
+        if raw.lower() in _ALLOWED_REVEAL_VERBS:
+            if tier in TIERS:
+                actions.append(f"compare_{tier}")
+                return
+            raise ValueError(f"missing or invalid tier for reveal action: {payload!r}")
         raise ValueError(f"unknown planner action: {payload!r}")
 
     fragments = [text]
     fragments.extend(match.group(1) for match in FENCE_RE.finditer(text))
     errors: list[str] = []
     for fragment in fragments:
-        try:
-            add_payload(json.loads(fragment))
-        except Exception as exc:
-            errors.append(str(exc))
-        for match in ACTION_RE.finditer(fragment):
+        for candidate in _iter_json_values(fragment):
             try:
-                add_payload(json.loads(match.group(0)))
+                add_payload(candidate)
             except Exception as exc:
                 errors.append(str(exc))
     deduped: list[str] = []

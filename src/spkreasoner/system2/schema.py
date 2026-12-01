@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from numbers import Number
+from numbers import Real
 from typing import Any, Mapping
 
 from .core import TIERS, binary_label, strength_label
@@ -27,6 +28,10 @@ def _require(condition: bool, message: str) -> None:
         raise TraceValidationError(message)
 
 
+def _is_finite_real(value: Any) -> bool:
+    return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 def validate_trace_schema(trace: Mapping[str, Any]) -> None:
     expected = {"claim", "plan", "evidence", "decision", "verify"}
     got = set(trace)
@@ -42,8 +47,10 @@ def validate_trace_schema(trace: Mapping[str, Any]) -> None:
         _require(isinstance(claim.get(field), str) and bool(claim[field]), f"claim.{field} required")
     _require(isinstance(plan, Mapping), "plan must be an object")
     _require(isinstance(plan.get("revealed_tiers"), list) and plan["revealed_tiers"], "plan.revealed_tiers required")
-    for tier in plan["revealed_tiers"]:
-        _require(str(tier) in TIERS, f"invalid revealed tier {tier!r}")
+    revealed_strs = [str(tier) for tier in plan["revealed_tiers"]]
+    for tier in revealed_strs:
+        _require(tier in TIERS, f"invalid revealed tier {tier!r}")
+    _require(len(set(revealed_strs)) == len(revealed_strs), f"duplicate revealed_tiers: {revealed_strs}")
     _require(isinstance(evidence, list) and evidence, "evidence must be non-empty")
     evidence_tiers = []
     for item in evidence:
@@ -53,15 +60,17 @@ def validate_trace_schema(trace: Mapping[str, Any]) -> None:
         _require(tier in TIERS, f"invalid evidence tier {tier!r}")
         _require(str(item.get("tool_name")) == f"compare_{tier}", f"invalid tool_name for {tier}")
         for field in ("score", "log_lr"):
-            _require(isinstance(item.get(field), Number), f"evidence.{tier}.{field} must be numeric")
+            _require(_is_finite_real(item.get(field)), f"evidence.{tier}.{field} must be finite numeric (not bool)")
         _require(isinstance(item.get("provenance"), Mapping), f"evidence.{tier}.provenance must be object")
         _require(isinstance(item.get("values"), Mapping), f"evidence.{tier}.values must be object")
-    _require(tuple(evidence_tiers) == tuple(plan["revealed_tiers"]), "evidence tier order must match plan")
+    _require(tuple(evidence_tiers) == tuple(revealed_strs), "evidence tier order must match plan")
     _require(isinstance(decision, Mapping), "decision must be an object")
-    _require(isinstance(decision.get("log_lr"), Number), "decision.log_lr must be numeric")
+    _require(_is_finite_real(decision.get("log_lr")), "decision.log_lr must be finite numeric (not bool)")
     _require(decision.get("label") == binary_label(float(decision["log_lr"])), "decision label/log_lr mismatch")
     _require(decision.get("strength") == strength_label(float(decision["log_lr"])), "decision strength/log_lr mismatch")
-    _require(isinstance(decision.get("fusion_head_id"), str) and decision["fusion_head_id"], "decision.fusion_head_id required")
+    _require(isinstance(decision.get("fusion_head_id"), str) and bool(decision["fusion_head_id"]), "decision.fusion_head_id required")
+    if "rule" in decision:
+        _require(isinstance(decision.get("rule"), str) and bool(decision["rule"]), "decision.rule must be non-empty string")
     _require(isinstance(verify, Mapping), "verify must be an object")
 
 

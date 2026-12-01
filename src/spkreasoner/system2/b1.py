@@ -346,7 +346,9 @@ def _select_demo_indices(rows: list[dict[str, Any]], llrs: dict[str, np.ndarray]
             continue
         left = traits.get(str(row["enroll"]), {})
         right = traits.get(str(row["test"]), {})
-        same_gender_accent = left.get("gender") == right.get("gender") and left.get("accent") == right.get("accent")
+        lg, rg = str(left.get("gender") or "").strip(), str(right.get("gender") or "").strip()
+        la, ra = str(left.get("accent") or "").strip(), str(right.get("accent") or "").strip()
+        same_gender_accent = bool(lg and rg and la and ra and lg == rg and la == ra)
         if not same_gender_accent:
             continue
         if float(llrs["T3"][idx]) < 0.0:

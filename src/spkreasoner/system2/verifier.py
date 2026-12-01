@@ -9,13 +9,38 @@ from .core import mask_id
 from .schema import TraceValidationError, validate_trace_schema
 
 
-def verify_trace(trace: Mapping[str, Any], calibration: CalibrationBundle, *, atol: float = 1e-5) -> dict[str, Any]:
+def verify_trace(
+    trace: Mapping[str, Any],
+    calibration: CalibrationBundle,
+    *,
+    atol: float = 1e-5,
+    verify_tier_llrs: bool = False,
+) -> dict[str, Any]:
     try:
         validate_trace_schema(trace)
         tiers = tuple(str(item) for item in trace["plan"]["revealed_tiers"])
         key = mask_id(tiers)
         if key not in calibration.fusion_heads:
             raise TraceValidationError(f"unknown fusion mask {key}")
+        expected_head = calibration.fusion_heads[key]
+        observed_head_id = str(trace["decision"]["fusion_head_id"])
+        if observed_head_id != expected_head.head_id:
+            raise TraceValidationError(
+                f"fusion_head_id_mismatch: expected={expected_head.head_id} observed={observed_head_id}"
+            )
+        if verify_tier_llrs:
+            for item in trace["evidence"]:
+                tier = str(item["tier"])
+                if tier not in calibration.tier_heads:
+                    raise TraceValidationError(f"unknown tier head {tier}")
+                exp_tier_llr = float(
+                    calibration.tier_heads[tier].transform(np.asarray([float(item["score"])], dtype=np.float64))[0]
+                )
+                obs_tier_llr = float(item["log_lr"])
+                if abs(obs_tier_llr - exp_tier_llr) > atol:
+                    raise TraceValidationError(
+                        f"tier_llr_mismatch({tier}): expected={exp_tier_llr:.6f} observed={obs_tier_llr:.6f}"
+                    )
         observed = float(trace["decision"]["log_lr"])
         llrs = {
             str(item["tier"]): np.asarray([float(item["log_lr"])], dtype=np.float64)

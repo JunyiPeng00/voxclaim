@@ -565,8 +565,11 @@ def significant_tokens(text: str) -> list[str]:
 
 
 def supporting_span(transcript: str, tokens: list[str], window: int = 72) -> str:
-    low = transcript.lower()
-    positions = [low.find(tok) for tok in tokens if low.find(tok) >= 0]
+    positions: list[int] = []
+    for tok in tokens:
+        match = re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", transcript, flags=re.IGNORECASE)
+        if match:
+            positions.append(match.start())
     if not positions:
         return ""
     pos = min(positions)
@@ -589,10 +592,13 @@ def ground_content_claim(claim: str, enroll_transcript: str, test_transcript: st
             "support_role": None,
             "support_span": "",
         }
-    joined = f"{enroll_norm} {test_norm}"
-    matched = [tok for tok in tokens if tok in joined]
-    missing = [tok for tok in tokens if tok not in joined]
-    exact = bool(claim_norm and (claim_norm in enroll_norm or claim_norm in test_norm))
+    enroll_tokens = set(WORD_RE.findall(enroll_norm))
+    test_tokens = set(WORD_RE.findall(test_norm))
+    joined_tokens = enroll_tokens | test_tokens
+    matched = [tok for tok in tokens if tok in joined_tokens]
+    missing = [tok for tok in tokens if tok not in joined_tokens]
+    exact_pattern = re.compile(rf"(?<!\w){re.escape(claim_norm)}(?!\w)") if claim_norm else None
+    exact = bool(exact_pattern and (exact_pattern.search(enroll_norm) or exact_pattern.search(test_norm)))
     if exact or len(matched) == len(tokens) or (len(tokens) >= 3 and len(matched) / len(tokens) >= 0.67):
         status = "GROUNDED"
     elif matched:
@@ -602,8 +608,8 @@ def ground_content_claim(claim: str, enroll_transcript: str, test_transcript: st
     support_role = None
     span = ""
     if matched:
-        enroll_hits = sum(1 for tok in matched if tok in enroll_norm)
-        test_hits = sum(1 for tok in matched if tok in test_norm)
+        enroll_hits = sum(1 for tok in matched if tok in enroll_tokens)
+        test_hits = sum(1 for tok in matched if tok in test_tokens)
         if enroll_hits >= test_hits and enroll_hits:
             support_role = "enroll"
             span = supporting_span(enroll_transcript, matched)

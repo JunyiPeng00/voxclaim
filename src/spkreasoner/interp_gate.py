@@ -263,7 +263,7 @@ def _trial_arrays(
         a = idx[str(trial["anchor_utt_id"])]
         p = idx[str(trial["positive_utt_id"])]
         h = idx[str(trial["hard_utt_id"])]
-        anchor_card = cards[str(trial["positive_card_id"])]
+        anchor_card = cards[str(trial.get("anchor_card_id") or trial["positive_card_id"])]
         pos_card = cards[str(trial["positive_card_id"])]
         hard_card = cards[str(trial["hard_card_id"])]
         values = {

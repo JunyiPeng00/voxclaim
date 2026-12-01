@@ -118,7 +118,9 @@ def hard_flags_for_traces(traces: list[dict[str, Any]], paths: SubstratePaths) -
             continue
         left = traits.get(str(claim.get("enroll_utt")), {})
         right = traits.get(str(claim.get("test_utt")), {})
-        out[str(claim.get("trial_id"))] = bool(left.get("gender") == right.get("gender") and left.get("accent") == right.get("accent"))
+        lg, rg = str(left.get("gender") or "").strip(), str(right.get("gender") or "").strip()
+        la, ra = str(left.get("accent") or "").strip(), str(right.get("accent") or "").strip()
+        out[str(claim.get("trial_id"))] = bool(lg and rg and la and ra and lg == rg and la == ra)
     return out
 
 

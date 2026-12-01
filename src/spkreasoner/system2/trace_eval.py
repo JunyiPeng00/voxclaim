@@ -65,6 +65,21 @@ DECISIVE_TIER_PATTERNS = (
 VERDICT_WORDS = {"accept", "reject"}
 STRENGTH_WORDS = {"inconclusive", "weak", "moderate", "strong", "very_strong", "very strong"}
 CONFLICT_WORD_RE = re.compile(r"\b(?:conflict|conflicting|conflicted|opposite|oppose|opposes|lean in opposite)\b", re.IGNORECASE)
+NEGATED_CONFLICT_RE = re.compile(
+    r"\b(?:no|not|without|never|neither|none|lack(?:s|ing)?|absence\s+of|free\s+of)\s+"
+    r"(?:any\s+|apparent\s+|clear\s+|significant\s+)?"
+    r"(?:conflict|conflicting|conflicted|opposite|opposition|disagreement)\b"
+    r"|\bdo(?:es)?\s+not\s+(?:conflict|oppose|lean\s+in\s+opposite)\b",
+    re.IGNORECASE,
+)
+
+
+def has_affirmative_conflict_mention(text: str) -> bool:
+    """Return True iff text asserts a conflict rather than negating one ('no conflict')."""
+    if not text:
+        return False
+    scrubbed = NEGATED_CONFLICT_RE.sub(" ", text)
+    return bool(CONFLICT_WORD_RE.search(scrubbed))
 NAMED_WORD_RE = re.compile(r"\b(?:named|T1\s*(?:\+|and)\s*T2|T1|T2)\b", re.IGNORECASE)
 RESIDUAL_WORD_RE = re.compile(r"\b(?:residual|T3)\b", re.IGNORECASE)
 RESOLUTION_WORD_RE = re.compile(r"\b(?:resolve|resolved|resolution|decisive|final|verdict|fusion|overrid|carrier)\w*\b", re.IGNORECASE)
@@ -211,7 +226,7 @@ def extract_grounding_mentions(
         if re.search(rf"\b{re.escape(pattern)}\b", strength_text):
             (grounded if normalized in allowed["strength"] else ungrounded).add(("strength", normalized))
 
-    if CONFLICT_WORD_RE.search(text):
+    if has_affirmative_conflict_mention(text):
         (grounded if allowed["conflict_flag"] else ungrounded).add(("conflict_flag", "true"))
     return grounded, ungrounded
 
@@ -264,7 +279,7 @@ def conflict_subset_index(out_dir: Path, calibration: CalibrationBundle) -> dict
 def articulates_named_residual_conflict(text: str, *, final_label: str) -> bool:
     if not text:
         return False
-    has_conflict = bool(CONFLICT_WORD_RE.search(text))
+    has_conflict = has_affirmative_conflict_mention(text)
     has_named = bool(NAMED_WORD_RE.search(text))
     has_residual = bool(RESIDUAL_WORD_RE.search(text))
     has_resolution = bool(RESOLUTION_WORD_RE.search(text))

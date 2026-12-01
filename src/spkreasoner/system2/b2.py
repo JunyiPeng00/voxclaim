@@ -28,7 +28,9 @@ def build_subset(paths: SubstratePaths, out_dir: Path, *, seed: int = SEED, n_ta
             continue
         left = traits.get(str(row["enroll"]), {})
         right = traits.get(str(row["test"]), {})
-        hard = left.get("gender") == right.get("gender") and left.get("accent") == right.get("accent")
+        lg, rg = str(left.get("gender") or "").strip(), str(right.get("gender") or "").strip()
+        la, ra = str(left.get("accent") or "").strip(), str(right.get("accent") or "").strip()
+        hard = bool(lg and rg and la and ra and lg == rg and la == ra)
         (hard_non if hard else other_non).append(idx)
     rng = np.random.default_rng(seed)
     target_keep = rng.choice(np.asarray(targets), size=min(n_target, len(targets)), replace=False).tolist()
@@ -50,7 +52,12 @@ def build_subset(paths: SubstratePaths, out_dir: Path, *, seed: int = SEED, n_ta
                 "enroll": str(row["enroll"]),
                 "test": str(row["test"]),
                 "label": int(row["label"]),
-                "hard_same_gender_accent": bool(left.get("gender") == right.get("gender") and left.get("accent") == right.get("accent")),
+                "hard_same_gender_accent": bool(
+                    str(left.get("gender") or "").strip()
+                    and str(left.get("gender") or "").strip() == str(right.get("gender") or "").strip()
+                    and str(left.get("accent") or "").strip()
+                    and str(left.get("accent") or "").strip() == str(right.get("accent") or "").strip()
+                ),
                 "enroll_traits": left,
                 "test_traits": right,
             }
