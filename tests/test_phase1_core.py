@@ -170,6 +170,18 @@ def test_topn_side_stats_own_speaker_exclusion() -> None:
         utts, cohort, top_n=1, utt_speakers=speakers, cohort_speakers=speakers, verbose=False
     )
     assert np.allclose(m_exc, 0.0)
+    # With own-speaker exclusion across MULTIPLE rows per speaker, all own rows are excluded
+    cohort_multi = safe_l2_normalize(np.vstack([cohort, cohort]))
+    speakers_multi = speakers + speakers
+    m_exc_multi, _ = topn_side_stats(
+        utts,
+        cohort_multi,
+        top_n=1,
+        utt_speakers=speakers,
+        cohort_speakers=speakers_multi,
+        verbose=False,
+    )
+    assert np.allclose(m_exc_multi, 0.0)
     base = row_cosine(utts, np.asarray([0, 1]), np.asarray([0, 2]))
     assert base[0] == pytest.approx(1.0) and base[1] == pytest.approx(0.0)
     normed = asnorm_pair_scores(base, np.asarray([0, 1]), np.asarray([0, 2]), m_exc, np.ones(4, dtype=np.float32))
@@ -216,7 +228,11 @@ def test_decisive_tier_and_conflict_parity_under_nonuniform_weights() -> None:
 
 def test_feature_shard_weights_only_roundtrip(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
-    from spkreasoner.encoder_probe.features import load_feature_shard, save_feature_shard
+    from spkreasoner.encoder_probe.features import (
+        load_feature_shard,
+        load_mean_embeddings_by_layer,
+        save_feature_shard,
+    )
 
     shard = tmp_path / "shard_00_of_01.pt"
     save_feature_shard(
@@ -235,6 +251,13 @@ def test_feature_shard_weights_only_roundtrip(tmp_path: Path) -> None:
     assert loaded["utt_ids"] == ["u1"]
     assert torch.equal(loaded["means"], torch.ones(1, 2, 4))
     assert list(tmp_path.glob("*.tmp")) == []
+
+    utt_ids, utt_to_spk, mat, layer_names = load_mean_embeddings_by_layer([shard])
+    assert utt_ids == ["u1"]
+    assert utt_to_spk == {"u1": "s1"}
+    assert layer_names == ["l0", "l1"]
+    assert mat.shape == (1, 2, 4)
+    assert np.allclose(mat, np.ones((1, 2, 4), dtype=np.float32))
 
 
 def test_rhythm_merge_shards_collects_worker_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

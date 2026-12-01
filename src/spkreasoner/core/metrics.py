@@ -141,7 +141,12 @@ def min_cllr_pav(scores: np.ndarray, labels: np.ndarray) -> float:
 
 
 def min_cllr_from_scores(scores: np.ndarray, labels: np.ndarray) -> float:
-    """Parametric 1D affine-logistic C_llr surrogate (kept for v1 schema compatibility)."""
+    """Parametric 1D affine-logistic C_llr surrogate (kept for v1 schema compatibility).
+
+    Note: unlike `min_cllr_pav` (constrained to monotone non-decreasing maps), an
+    unconstrained logistic fit can invert scores with a negative slope, so
+    `min_cllr_pav <= min_cllr_from_scores` holds for positive-slope scorers.
+    """
     s, y = _validate_scores_labels(scores, labels)
     if s.size == 0 or np.unique(y).size < 2:
         return float("nan")

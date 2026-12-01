@@ -36,16 +36,19 @@ def topn_side_stats(
             raise ValueError("utt_speakers length must match normed rows")
         if len(cohort_speakers) != cohort_normed.shape[0]:
             raise ValueError("cohort_speakers length must match cohort_normed rows")
-        cohort_idx_by_spk = {str(spk): idx for idx, spk in enumerate(cohort_speakers)}
+        cohort_idx_by_spk: dict[str, list[int]] = {}
+        for idx, spk in enumerate(cohort_speakers):
+            cohort_idx_by_spk.setdefault(str(spk), []).append(idx)
     else:
         cohort_idx_by_spk = {}
 
     means = np.empty(normed.shape[0], dtype=np.float32)
     stds = np.empty(normed.shape[0], dtype=np.float32)
-    max_cohort = cohort_normed.shape[0] - (1 if exclude_own and cohort_normed.shape[0] > 1 else 0)
+    max_self_cols = max((len(cols) for cols in cohort_idx_by_spk.values()), default=0) if exclude_own else 0
+    max_cohort = cohort_normed.shape[0] - max_self_cols if exclude_own else cohort_normed.shape[0]
     k = min(int(top_n), max_cohort)
     if k <= 0:
-        raise ValueError(f"top_n must be >= 1, got {top_n}")
+        raise ValueError(f"top_n must be >= 1 with available cohort size {max_cohort}, got {top_n}")
     kth = cohort_normed.shape[0] - k
     for start in range(0, normed.shape[0], chunk_size):
         end = min(start + chunk_size, normed.shape[0])
@@ -54,9 +57,9 @@ def topn_side_stats(
             scores = np.array(scores, dtype=np.float32, copy=True)
             for offset in range(end - start):
                 spk = str(utt_speakers[start + offset])
-                col = cohort_idx_by_spk.get(spk)
-                if col is not None:
-                    scores[offset, col] = -np.inf
+                cols = cohort_idx_by_spk.get(spk)
+                if cols:
+                    scores[offset, cols] = -np.inf
         top = np.partition(scores, kth=kth, axis=1)[:, -k:]
         means[start:end] = top.mean(axis=1)
         stds[start:end] = np.maximum(top.std(axis=1), float(std_floor))

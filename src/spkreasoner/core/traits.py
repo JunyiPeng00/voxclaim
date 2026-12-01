@@ -91,8 +91,8 @@ def t1_score_v2(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str, 
     else:
         components.append(("gender", None, float(T1_WEIGHTS[0])))
 
-    age_a = AGE_ORDER_V2.get(left_age) if is_known_trait(left_age) else None
-    age_b = AGE_ORDER_V2.get(right_age) if is_known_trait(right_age) else None
+    age_a = AGE_ORDER_V2.get(left_age.lower()) if is_known_trait(left_age) else None
+    age_b = AGE_ORDER_V2.get(right_age.lower()) if is_known_trait(right_age) else None
     if age_a is not None and age_b is not None:
         components.append(("age_range", 1.0 - min(abs(age_a - age_b), 5) / 5.0, float(T1_WEIGHTS[1])))
     elif is_known_trait(left_age) and is_known_trait(right_age):
@@ -105,8 +105,8 @@ def t1_score_v2(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str, 
     else:
         components.append(("accent", None, float(T1_WEIGHTS[2])))
 
-    pitch_a = PITCH_ORDER.get(left_pitch) if is_known_trait(left_pitch) else None
-    pitch_b = PITCH_ORDER.get(right_pitch) if is_known_trait(right_pitch) else None
+    pitch_a = PITCH_ORDER.get(left_pitch.lower()) if is_known_trait(left_pitch) else None
+    pitch_b = PITCH_ORDER.get(right_pitch.lower()) if is_known_trait(right_pitch) else None
     if pitch_a is not None and pitch_b is not None:
         components.append(("pitch_level", 1.0 - min(abs(pitch_a - pitch_b), 4) / 4.0, float(T1_WEIGHTS[3])))
     elif is_known_trait(left_pitch) and is_known_trait(right_pitch):

@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from spkreasoner.io import atomic_torch_save, safe_torch_load
+import numpy as np
 import torch
+
+from spkreasoner.io import atomic_torch_save, safe_torch_load
 
 
 def feature_root(out_dir: Path, encoder: str, split: str) -> Path:
