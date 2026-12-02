@@ -34,7 +34,12 @@ def strength_label(log_lr: float) -> str:
 
 
 def enfsi_strength_label(log_lr: float) -> str:
-    """Forensic ENFSI verbal scale using base-10 log-likelihood ratio |log10(LR)|."""
+    """Forensic ENFSI (2015) verbal scale using base-10 log-likelihood ratio |log10(LR)|.
+
+    Bands follow ENFSI 2015: [0.5, 1) weak (with <0.5 separated as inconclusive for
+    near-neutral LRs), [1, 2) moderate, [2, 3) moderately_strong, [3, 4) strong,
+    [4, 6) very_strong (LR 10^4 to 10^6), and >= 6 extremely_strong (LR >= 10^6).
+    """
     mag_log10 = abs(_require_finite_log_lr(log_lr)) / math.log(10.0)
     if mag_log10 < 0.5:
         return "inconclusive"
@@ -46,7 +51,7 @@ def enfsi_strength_label(log_lr: float) -> str:
         return "moderately_strong"
     if mag_log10 < 4.0:
         return "strong"
-    if mag_log10 < 5.0:
+    if mag_log10 < 6.0:
         return "very_strong"
     return "extremely_strong"
 

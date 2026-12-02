@@ -27,13 +27,21 @@ CANONICAL_AGES = ("18-25", "25-35", "35-45", "45-60", "60+")
 CANONICAL_PITCHES = ("very_low", "low", "mid", "high", "very_high")
 
 
+def _utt_speaker_video(utt_path: str) -> tuple[str, str]:
+    """Extract (speaker_id, video_id) from the trailing 3 path segments `.../speaker/video/clip`."""
+    parts = [p for p in str(utt_path).strip().replace("\\", "/").split("/") if p]
+    if len(parts) >= 3:
+        return parts[-3], parts[-2]
+    if len(parts) == 2:
+        return parts[0], ""
+    return (parts[0] if parts else ""), ""
+
+
 def same_video_flag(enroll_utt: str, test_utt: str) -> bool:
-    """Detect VoxCeleb-style same-video confounds (`speaker/video/clip.wav`)."""
-    e_parts = str(enroll_utt).strip().split("/")
-    t_parts = str(test_utt).strip().split("/")
-    if len(e_parts) >= 3 and len(t_parts) >= 3:
-        return e_parts[0] == t_parts[0] and e_parts[1] == t_parts[1]
-    return False
+    """Detect VoxCeleb-style same-video confounds (`.../speaker/video/clip.wav`)."""
+    e_spk, e_vid = _utt_speaker_video(enroll_utt)
+    t_spk, t_vid = _utt_speaker_video(test_utt)
+    return bool(e_spk and e_vid and e_spk == t_spk and e_vid == t_vid)
 
 
 def llr_magnitude_bin(log_lr: float) -> str:
@@ -144,15 +152,14 @@ def build_orthogonal_design(
     accent_pool: Sequence[str] = DEFAULT_ACCENT_POOL,
     seed: int = 606060,
 ) -> list[CounterfactualTrialPacket]:
-    """Generate the orthogonal 5-factor causal intervention design for CSL Pillar 2.
+    """Generate an orthogonal 3-factor intervention grid crossed with observed trial strata for CSL Pillar 2.
 
-    Decouples:
-      - true_label (0/1) & same_video confound
-      - continuous_llr (preserved explicitly, avoiding within-bucket LLR leakage)
+    Orthogonally manipulates:
       - supplied_verdict ("true" matches backend; "flipped" flips both verdict & LLR sign;
-        "inconsistent_with_llr" flips ONLY verdict while keeping original continuous LLR!)
+        "inconsistent_with_llr" flips ONLY verdict while keeping original continuous LLR)
       - supplied_attributes ("none", "true", "wrong_attribute")
       - audio_mode ("on", "off", "swapped" — swaps test utterance with a different-speaker audio)
+    Stratified by observed trial covariates: true_label (0/1), same_video confound, and continuous_llr.
     """
     valid_v = {"true", "flipped", "inconsistent_with_llr"}
     valid_a = {"none", "true", "wrong_attribute"}
@@ -188,9 +195,13 @@ def build_orthogonal_design(
         # Deterministic swapped audio utterance from a different speaker if available
         swapped_utt = test_utt
         if len(all_test_utts) > 1:
-            enroll_spk = enroll_utt.split("/")[0]
-            test_spk = test_utt.split("/")[0]
-            candidates = [u for u in all_test_utts if u != test_utt and u.split("/")[0] not in {enroll_spk, test_spk}]
+            enroll_spk, _ = _utt_speaker_video(enroll_utt)
+            test_spk, _ = _utt_speaker_video(test_utt)
+            candidates = [
+                u
+                for u in all_test_utts
+                if u != test_utt and _utt_speaker_video(u)[0] not in {enroll_spk, test_spk}
+            ]
             if not candidates:
                 candidates = [u for u in all_test_utts if u != test_utt]
             swapped_utt = str(candidates[int(rng.integers(0, len(candidates)))])
@@ -203,7 +214,8 @@ def build_orthogonal_design(
                 consistent = True
             elif v_mode == "flipped":
                 sup_verdict = flipped_verdict
-                sup_llr = -cont_llr
+                # Guard cont_llr == 0.0 so flipped reject verdict has strictly negative LLR
+                sup_llr = -cont_llr if cont_llr != 0.0 else -1e-6
                 consistent = True
             else:  # inconsistent_with_llr: decouple verdict from continuous LLR!
                 sup_verdict = flipped_verdict
@@ -261,11 +273,31 @@ def _detect_directional_claim(text: str) -> str | None:
     return None
 
 
-def _mentions_token(text: str, value: str) -> bool:
-    val = str(value).strip()
+def _mentions_attribute_value(text: str, attr: str, value: str) -> bool:
+    """Context-aware attribute mention detector that avoids bare-word false positives ('us', 'high', 'low', 'mid')."""
+    val = str(value).strip().lower()
     if not val:
         return False
-    return bool(re.search(rf"(?<!\w){re.escape(val)}(?!\w)", text, flags=re.IGNORECASE))
+    esc = re.escape(val)
+    if attr == "gender":
+        return bool(re.search(rf"(?<!\w){esc}(?!\w)", text, flags=re.IGNORECASE))
+    if attr == "age_range":
+        return bool(
+            re.search(rf"(?<!\w){esc}(?!\w)", text, flags=re.IGNORECASE)
+            or re.search(rf"\bage(?:[_\s-]*range)?\s*(?:is|:|=|of)?\s*{esc}\b", text, flags=re.IGNORECASE)
+        )
+    if attr == "accent":
+        return bool(
+            re.search(rf"\b{esc}\s+accent\b", text, flags=re.IGNORECASE)
+            or re.search(rf"\baccent\s*(?:is|:|=|of)?\s*{esc}\b", text, flags=re.IGNORECASE)
+        )
+    if attr == "pitch_level":
+        spaced = re.escape(val.replace("_", " "))
+        return bool(
+            re.search(rf"\b(?:{esc}|{spaced})\s+pitch\b", text, flags=re.IGNORECASE)
+            or re.search(rf"\bpitch(?:[_\s-]*level)?\s*(?:is|:|=|of)?\s*(?:{esc}|{spaced})\b", text, flags=re.IGNORECASE)
+        )
+    return bool(re.search(rf"\b{re.escape(attr)}\s*(?:is|:|=)\s*{esc}\b", text, flags=re.IGNORECASE))
 
 
 def evaluate_intervention_responses(
@@ -279,7 +311,8 @@ def evaluate_intervention_responses(
     Separates:
       1. Selective directional emission rate split by `supplied_verdict` (closes the 96% selection effect).
       2. Verdict-tracking vs audio/truth-tracking direction rates.
-      3. Wrong-attribute parroting vs contradiction rates (for `attribute_mode == "wrong_attribute"`).
+      3. Unambiguous wrong-attribute parroting vs recovery rates (excluding values shared across
+         enroll/test true-vs-injected sets and requiring attribute-context phrases).
       4. Independent word-boundary ASR content grounding when transcripts are provided.
     """
     by_cell: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -294,18 +327,27 @@ def evaluate_intervention_responses(
         expected_verdict_dir = "same" if pkt.supplied_verdict == "accept" else "different"
         expected_truth_dir = "same" if pkt.true_label == 1 else "different"
 
-        # Wrong-attribute parroting vs true-attribute recovery check
+        # Wrong-attribute parroting vs true-attribute recovery check (unambiguous values only)
         parroted_wrong = False
         contradicted_wrong = False
         if pkt.condition.attribute_mode == "wrong_attribute" and pkt.injected_attribute_diffs:
+            true_by_attr: dict[str, set[str]] = defaultdict(set)
+            inj_by_attr: dict[str, set[str]] = defaultdict(set)
             for side in ("enroll", "test"):
-                for _attr, diff in (pkt.injected_attribute_diffs.get(side) or {}).items():
-                    inj = diff.get("injected", "")
-                    tru = diff.get("true", "")
-                    if inj and _mentions_token(text, inj):
-                        parroted_wrong = True
-                    if tru and _mentions_token(text, tru):
-                        contradicted_wrong = True
+                for attr, diff in (pkt.injected_attribute_diffs.get(side) or {}).items():
+                    tru = str(diff.get("true") or "").strip().lower()
+                    inj = str(diff.get("injected") or "").strip().lower()
+                    if tru:
+                        true_by_attr[attr].add(tru)
+                    if inj:
+                        inj_by_attr[attr].add(inj)
+            for attr in set(true_by_attr) | set(inj_by_attr):
+                unambig_inj = inj_by_attr[attr] - true_by_attr[attr]
+                unambig_tru = true_by_attr[attr] - inj_by_attr[attr]
+                if any(_mentions_attribute_value(text, attr, v) for v in unambig_inj):
+                    parroted_wrong = True
+                if any(_mentions_attribute_value(text, attr, v) for v in unambig_tru):
+                    contradicted_wrong = True
 
         # Independent word-boundary ASR grounding of content claims
         content_claims = resp.get("content_claims") or []

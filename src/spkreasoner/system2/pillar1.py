@@ -209,18 +209,20 @@ def cllr_verbalizability_decomposition(
         eval_llr = cv_llr[valid_mask]
         eval_y = y[valid_mask]
         mb = metric_block(eval_llr, eval_y, scores_are_loglr=True)
-        # For 1D raw scores, also compute exact raw-score PAV bound (invariant to CV fold shift)
-        raw_pav = min_cllr_pav(arr.reshape(-1), y) if arr.ndim == 1 else float(mb["cllr_min_pav"])
+        # Use uniform CV-LLR PAV estimator across both 1D and 2D scorers so all ratios are apples-to-apples;
+        # keep raw-score PAV as a separate diagnostic for 1D inputs.
+        cv_pav = float(mb["cllr_min_pav"])
+        raw_pav = float(min_cllr_pav(arr.reshape(-1), y)) if arr.ndim == 1 else None
         cllr_act = float(mb["cllr_actual"]) if mb["cllr_actual"] is not None else float("nan")
         per_scorer[name] = {
             "eer": float(mb["eer"]),
             "min_dcf_0p01": float(mb["min_dcf_0p01"]),
             "auc": float(mb["auc"]),
-            "cllr_min_pav": float(raw_pav),
-            "cllr_min_pav_cv_llr": float(mb["cllr_min_pav"]),
+            "cllr_min_pav": cv_pav,
+            "cllr_min_pav_raw_1d": raw_pav,
             "cllr_actual_cv": cllr_act,
-            "calibration_loss_cv": float(cllr_act - float(mb["cllr_min_pav"])) if math.isfinite(cllr_act) else float("nan"),
-            "info_bits_bound": max(0.0, 1.0 - float(raw_pav)) if math.isfinite(raw_pav) else float("nan"),
+            "calibration_loss_cv": float(cllr_act - cv_pav) if math.isfinite(cllr_act) and math.isfinite(cv_pav) else float("nan"),
+            "info_bits_bound": max(0.0, 1.0 - cv_pav) if math.isfinite(cv_pav) else float("nan"),
         }
 
     bound: dict[str, Any] = {
@@ -234,12 +236,16 @@ def cllr_verbalizability_decomposition(
         i_named = float(per_scorer[named_key]["info_bits_bound"])
         i_full = float(per_scorer[full_key]["info_bits_bound"])
         i_resid = float(per_scorer[residual_key]["info_bits_bound"]) if residual_key in per_scorer else None
+        raw_ratio = (i_named / i_full) if i_full > 1e-12 else float("nan")
+        clamped_ratio = min(max(raw_ratio, 0.0), 1.0) if math.isfinite(raw_ratio) else float("nan")
         bound.update(
             {
                 "I_named_bits": i_named,
                 "I_full_bits": i_full,
                 "I_residual_bits": i_resid,
-                "verbalizable_fraction": (i_named / i_full) if i_full > 1e-12 else float("nan"),
+                "verbalizable_fraction": clamped_ratio,
+                "verbalizable_fraction_unclamped": raw_ratio,
+                "named_exceeds_full": bool(math.isfinite(raw_ratio) and raw_ratio > 1.0),
                 "unverbalizable_gap_bits": max(0.0, i_full - i_named),
             }
         )
@@ -342,7 +348,9 @@ class ReferenceTraceableNarrator:
         decision = trace.get("decision") or {}
         ev = list(trace.get("evidence") or [])
         revealed = [str(item["tier"]) for item in ev]
-        conflict = conflict_flag(ev, calibration=calibration) if len(ev) == 3 else bool(plan.get("conflict_flag"))
+        by_tier = evidence_by_tier(trace)
+        all_three_revealed = all(tier in by_tier for tier in TIERS)
+        conflict = conflict_flag(ev, calibration=calibration) if all_three_revealed else False
         decisive = calibrated_decisive_tier(trace, calibration)
         fused_llr = float(decision.get("log_lr", 0.0))
         label = str(decision.get("label") or binary_label(fused_llr))
@@ -365,8 +373,7 @@ class ReferenceTraceableNarrator:
             coverage.add(f"tier:{tier}:log_lr")
 
         residual_disclosed = False
-        if conflict:
-            by_tier = evidence_by_tier(trace)
+        if conflict and all_three_revealed:
             named_llr = (
                 fuse_evidence(calibration, [by_tier["T1"], by_tier["T2"]], ["T1", "T2"])
                 if calibration is not None and "T1+T2" in calibration.fusion_heads

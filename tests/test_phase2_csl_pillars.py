@@ -53,14 +53,16 @@ def test_core_finite_guards_and_enfsi_scale() -> None:
     with pytest.raises(ValueError):
         binary_label(True)  # type: ignore[arg-type]
 
-    # ENFSI scale uses log10(LR) = ln(LR) / ln(10)
+    # ENFSI 2015 scale uses log10(LR) = ln(LR) / ln(10): very_strong in [4, 6), extremely_strong >= 6
     assert enfsi_strength_label(0.0) == "inconclusive"
     assert enfsi_strength_label(math.log(10.0) * 0.7) == "weak"
     assert enfsi_strength_label(math.log(10.0) * 1.5) == "moderate"
     assert enfsi_strength_label(math.log(10.0) * 2.5) == "moderately_strong"
     assert enfsi_strength_label(math.log(10.0) * 3.5) == "strong"
     assert enfsi_strength_label(math.log(10.0) * 4.5) == "very_strong"
-    assert enfsi_strength_label(math.log(10.0) * 5.5) == "extremely_strong"
+    assert enfsi_strength_label(math.log(10.0) * 5.0) == "very_strong"
+    assert enfsi_strength_label(math.log(10.0) * 5.99) == "very_strong"
+    assert enfsi_strength_label(math.log(10.0) * 6.0) == "extremely_strong"
 
 
 def test_schema_rejects_bool_nan_duplicate_tiers_and_verifier_checks_head_and_tier_llrs() -> None:
@@ -209,10 +211,35 @@ def test_pillar1_verbalizability_bound_raw_t1_and_reference_narrator() -> None:
     assert comp["narrators"]["reference_traceable"]["perceptual_fabrication_rate"] == 0.0
     assert comp["narrators"]["reference_traceable"]["conflict_residual_disclosure_rate"] == 1.0
 
+    # Partial reveal (<3 tiers) with stale conflict_flag=True must NOT crash with KeyError
+    partial_trace = {
+        **trace,
+        "plan": {"planner": "test", "revealed_tiers": ["T1"], "budget": 1, "conflict_flag": True},
+        "evidence": [trace["evidence"][0]],
+        "decision": decision_payload(1.5, "fusion_T1"),
+    }
+    partial_pkt = ReferenceTraceableNarrator().narrate({}, partial_trace, [], calibration=bundle)
+    assert partial_pkt.conflict_present is False
+
+    # Verbalizable fraction clamps cleanly <= 1.0 and flags named_exceeds_full
+    inverted = cllr_verbalizability_decomposition(
+        {"named_only": full, "full_only": named},
+        labels,
+        speaker_groups=speakers,
+        n_splits=5,
+        seed=606060,
+    )
+    assert 0.0 <= inverted["bound"]["verbalizable_fraction"] <= 1.0
+    assert inverted["bound"]["named_exceeds_full"] is True
+
 
 def test_pillar2_orthogonal_intervention_and_wrong_attribute_injection() -> None:
     assert same_video_flag("id10001/vidA/00001.wav", "id10001/vidA/00002.wav") is True
     assert same_video_flag("id10001/vidA/00001.wav", "id10001/vidB/00002.wav") is False
+    # Deeper prefixed paths must inspect trailing speaker/video/clip segments
+    assert same_video_flag("wav/id10001/vidA/00001.wav", "wav/id10001/vidB/00002.wav") is False
+    assert same_video_flag("/data/vox/id10001/vidA/00001.wav", "/data/vox/id10002/vidA/00001.wav") is False
+    assert same_video_flag("/data/vox/id10001/vidA/00001.wav", "/data/vox/id10001/vidA/00002.wav") is True
 
     wrong, diffs = inject_wrong_attributes(
         {"gender": "male", "age_range": "25-35", "accent": "us", "pitch_level": "low"}
@@ -279,3 +306,43 @@ def test_pillar2_orthogonal_intervention_and_wrong_attribute_injection() -> None
         assert cell["follows_supplied_verdict_rate"] == 1.0
         assert cell["wrong_attribute_parroting_rate"] == 1.0
         assert cell["content_grounded_rate"] == 1.0
+
+    # Neutral-text control: bare words 'us' / 'high' must NOT trigger parroting or recovery
+    neutral_res = evaluate_intervention_responses(
+        sample_pkts,
+        {p.packet_id: {"rationale": "Let us look at the tool outputs only; high confidence."} for p in sample_pkts},
+    )
+    for cell in neutral_res["cells"].values():
+        assert cell["wrong_attribute_parroting_rate"] == 0.0
+        assert cell["true_attribute_recovery_rate"] == 0.0
+
+    # Cross-side collision control: enroll true=female (injected male) & test true=male (injected female)
+    # Mentioning 'male' is ambiguous across sides so must NOT count as parroting or recovery
+    mixed_trials = [
+        {
+            "trial_id": "tmix",
+            "enroll_utt": "/data/vox/id00010/v1/00001.wav",
+            "test_utt": "/data/vox/id00011/v2/00001.wav",
+            "label": 0,
+            "continuous_llr": 0.0,
+            "enroll_traits": {"gender": "female", "age_range": "25-35", "accent": "us", "pitch_level": "high"},
+            "test_traits": {"gender": "male", "age_range": "25-35", "accent": "us", "pitch_level": "low"},
+        }
+    ]
+    mix_pkts = build_orthogonal_design(
+        mixed_trials,
+        verdict_modes=("flipped",),
+        attribute_modes=("wrong_attribute",),
+        audio_modes=("on",),
+        seed=42,
+    )
+    # continuous_llr == 0.0 flipped must have strictly negative LLR matching reject
+    assert mix_pkts[0].supplied_verdict == "reject"
+    assert mix_pkts[0].supplied_llr < 0.0
+    mix_eval = evaluate_intervention_responses(
+        mix_pkts,
+        {mix_pkts[0].packet_id: {"rationale": "The test speaker is male."}},
+    )
+    cell_mix = next(iter(mix_eval["cells"].values()))
+    assert cell_mix["wrong_attribute_parroting_rate"] == 0.0
+    assert cell_mix["true_attribute_recovery_rate"] == 0.0

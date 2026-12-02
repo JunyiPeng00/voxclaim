@@ -177,12 +177,12 @@ src/spkreasoner/system2/__init__.py	100644	7e87d16bc67d6f8f55ac546761128bfa51543
 src/spkreasoner/system2/b1.py	100644	da63b8a7577d263c58046a5369dc46b3bcd61f09	R	spkreasoner.system2.b1	API:spkreasoner.system2.b1	AST	CW	E	OUT:system2	OUT:system2	numpy	MIXED	MIX:system2	SYSTEM2	NDM	SILENT	AST
 src/spkreasoner/system2/b2.py	100644	1c3020eff06fd5673c1cb777201ea73a63d715c1	R	spkreasoner.system2.b2	API:spkreasoner.system2.b2	CM:system2-b2	CW	E	OUT:system2	OUT:system2	numpy	MIXED	MIX:system2	SYSTEM2	NDM	SILENT	AST
 src/spkreasoner/system2/calibration.py	100644	f1b893fc19849cd6d04938dc32d7cefda073b865	R	spkreasoner.system2.calibration	API:spkreasoner.system2.calibration	CM:system2-cal	-	-	arrays	NONE	numpy,sklearn	CORE	=	S2-CORE	KEEP	SILENT	AST
-src/spkreasoner/system2/core.py	100644	f3138fae7a7f8a257eed4a7a914e849fa5bcfe27	R	spkreasoner.system2.core	API:spkreasoner.system2.core	AST	-	-	values	NONE	math	CORE	=	S2-CORE	KEEP	SILENT	AST
+src/spkreasoner/system2/core.py	100644	0aeadc4377f5adb0cd3e0c196c6b820d3a82450c	R	spkreasoner.system2.core	API:spkreasoner.system2.core	AST	-	-	values	NONE	math	CORE	=	S2-CORE	KEEP	SILENT	AST
 src/spkreasoner/system2/data.py	100644	8869a3636be4c95a75dd05a68909c9aac5e391e6	R	spkreasoner.system2.data	API:spkreasoner.system2.data	AST	HR,CW	E	OUT:system2,OUT:frozen	OUT:system2	numpy	MIXED	MIX:system2	SYSTEM2	NDM	SILENT	AST
-src/spkreasoner/system2/interventions.py	100644	336fe9cb0ae683c6ff79e8626ebc060f70af8ee1	L	spkreasoner.system2.interventions	API:spkreasoner.system2.interventions	-	-	-	NONE	NONE	numpy	CORE	=	S2-CORE	KEEP	-	IMPORT
+src/spkreasoner/system2/interventions.py	100644	860e71f0a354fe3984a0b38bcd30a74f4e5a867f	L	spkreasoner.system2.interventions	API:spkreasoner.system2.interventions	-	-	-	NONE	NONE	numpy	CORE	=	S2-CORE	KEEP	-	IMPORT
 src/spkreasoner/system2/metrics.py	100644	c2f08701dc35979c85ec2c623fd447c83d6cc51f	R	spkreasoner.system2.metrics	API:spkreasoner.system2.metrics	AST	-	-	arrays	NONE	numpy,sklearn	CORE	=	S2-CORE	KEEP	SILENT	AST
 src/spkreasoner/system2/orchestrate.py	100644	80a1fa9096dc15dbc7a14688086546c68e7cbd2c	R	spkreasoner.system2.orchestrate	API:spkreasoner.system2.orchestrate	CM:system2-orch	HR,CW	E	EXT:audio,model,OUT:system2	OUT:system2	numpy,torch,transformers,lmdb	MIXED	MIX:system2	SYSTEM2-SCC	NDM	SILENT	AST
-src/spkreasoner/system2/pillar1.py	100644	c87d33dd6b6733efd09aa517d65199b7825badde	L	spkreasoner.system2.pillar1	API:spkreasoner.system2.pillar1	-	-	-	NONE	NONE	numpy	CORE	=	S2-CORE	KEEP	-	IMPORT
+src/spkreasoner/system2/pillar1.py	100644	f2386d4e1a66fa40f4e3b4a24c5cee9211e98477	L	spkreasoner.system2.pillar1	API:spkreasoner.system2.pillar1	-	-	-	NONE	NONE	numpy	CORE	=	S2-CORE	KEEP	-	IMPORT
 src/spkreasoner/system2/planner.py	100644	ec2ced834b28c18550d72a1583a41ac39b7a3e46	R	spkreasoner.system2.planner	API:spkreasoner.system2.planner	CM:system2-planner	-	-	values	NONE	json	CORE	=	S2-CORE	KEEP	SILENT	AST
 src/spkreasoner/system2/run.py	100644	fb9d9068cee6b7aad6d379ed869ec681c60846ef	R	spkreasoner.system2.run	API:spkreasoner.system2.run;MOD:spkreasoner.system2.run	CM:system2-run	CW	E	OUT:system2	OUT:system2	json	MIXED	MIX:system2	SYSTEM2	NDM	SILENT	AST,CLI
 src/spkreasoner/system2/schema.py	100644	73e5796a3507952b4a6dd0dfde063bbd5d8c59da	R	spkreasoner.system2.schema	API:spkreasoner.system2.schema	CM:system2-schema	-	-	values	NONE	dataclasses	CORE	=	S2-CORE	KEEP	SILENT	AST
@@ -196,6 +196,6 @@ src/spkreasoner/vox1o_verbalizability.py	100644	b7009cc53c710cd6b0a86434e2ea38d9
 tests/.gitkeep	100644	e69de29bb2d1d6434b8b29ae775ad8c2e48c5391	T	-	-	-	-	-	-	NONE	-	RETAIN	=	TEST	KEEP	-	OID
 tests/test_encoder_batch_equiv.py	100644	891784240bf0792058c8d56932a243c42574c8bb	T	-	CLI:tests/test_encoder_batch_equiv.py	CM:test-encoder	CW	E	synthetic	NONE	torch,spkreasoner	RETAIN	=	TEST	KEEP	-	AST
 tests/test_phase1_core.py	100644	9c9028be669b5fbab7da97b77c8ff10c54ef649a	T	-	pytest:tests/test_phase1_core.py	-	RR	-	NONE	NONE	pytest	RETAIN	=	TEST	KEEP	-	PYTEST
-tests/test_phase2_csl_pillars.py	100644	75322a6353d2fb1957b8fd03b1631218e4a6e9eb	T	-	pytest:tests/test_phase2_csl_pillars.py	-	RR	-	NONE	NONE	pytest	RETAIN	=	TEST	KEEP	-	PYTEST
+tests/test_phase2_csl_pillars.py	100644	7fa9edffc6a0f3f6d21999029d1cdaefc3256d66	T	-	pytest:tests/test_phase2_csl_pillars.py	-	RR	-	NONE	NONE	pytest	RETAIN	=	TEST	KEEP	-	PYTEST
 tests/test_system2.py	100644	fcddac7eeb6f1bf727ee589239226b656790d547	T	-	pytest:tests/test_system2.py	-	CW	-	synthetic	NONE	numpy,spkreasoner	RETAIN	=	TEST	KEEP	-	AST
 tests/test_trace_eval.py	100644	24d8b8c9745edb540015771e7cfc3d4d5811b5ab	T	-	pytest:tests/test_trace_eval.py	-	CW	-	synthetic	NONE	numpy,spkreasoner	RETAIN	=	TEST	KEEP	-	AST
