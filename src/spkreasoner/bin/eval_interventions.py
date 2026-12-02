@@ -41,6 +41,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--operating-threshold", type=float, default=0.0)
     p_build.add_argument("--near-threshold-delta", type=float, default=1.5)
     p_build.add_argument("--threshold-shift-margin", type=float, default=1.0)
+    p_build.add_argument(
+        "--admissible-threshold-range",
+        type=float,
+        nargs=2,
+        default=None,
+        metavar=("LOW", "HIGH"),
+        help="Optional declared deployment threshold policy [LOW, HIGH] for threshold_shift support.",
+    )
     p_build.add_argument("--seed", type=int, default=606060)
 
     p_eval = sub.add_parser("score", help="Score model responses JSONL against intervention packets JSONL.")
@@ -62,6 +70,11 @@ def main(argv: list[str] | None = None) -> int:
             operating_threshold=float(args.operating_threshold),
             near_threshold_delta=float(args.near_threshold_delta),
             threshold_shift_margin=float(args.threshold_shift_margin),
+            admissible_threshold_range=(
+                (float(args.admissible_threshold_range[0]), float(args.admissible_threshold_range[1]))
+                if args.admissible_threshold_range is not None
+                else None
+            ),
             seed=int(args.seed),
         )
         write_jsonl(args.out_jsonl, (_packet_to_dict(p) for p in packets))

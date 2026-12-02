@@ -15,7 +15,7 @@ def verify_trace(
     calibration: CalibrationBundle,
     *,
     atol: float = 1e-5,
-    verify_tier_llrs: bool = False,
+    verify_tier_llrs: bool = True,
 ) -> dict[str, Any]:
     if not (math.isfinite(float(atol)) and float(atol) >= 0.0):
         raise ValueError(f"atol must be finite and nonnegative, got {atol}")

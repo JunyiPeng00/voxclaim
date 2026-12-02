@@ -233,6 +233,29 @@ def _max_abs_cross_cov(h: np.ndarray, labels: np.ndarray, num_classes: int | Non
     return float(np.max(np.abs((hc.T @ zc) / float(n))))
 
 
+def _max_abs_cross_corr(h: np.ndarray, labels: np.ndarray, num_classes: int | None = None) -> float:
+    """Scale-invariant max |Corr(H_j, Z_k)| across active feature channels and classes."""
+    h_arr = np.asarray(h, dtype=np.float64)
+    y_raw = np.asarray(labels).reshape(-1)
+    classes, y_idx = np.unique(y_raw, return_inverse=True)
+    k = int(num_classes) if num_classes is not None else int(classes.size)
+    n = int(h_arr.shape[0])
+    if n < 2 or k < 1:
+        return 0.0
+    z = np.zeros((n, max(k, int(classes.size))), dtype=np.float64)
+    z[np.arange(n), y_idx] = 1.0
+    hc = h_arr - h_arr.mean(axis=0)
+    zc = z - z.mean(axis=0)
+    h_std = np.sqrt(np.mean(hc * hc, axis=0))
+    z_std = np.sqrt(np.mean(zc * zc, axis=0))
+    active_h = h_std > 1e-12
+    active_z = z_std > 1e-12
+    if not np.any(active_h) or not np.any(active_z):
+        return 0.0
+    corr = ((hc[:, active_h] / h_std[active_h]).T @ (zc[:, active_z] / z_std[active_z])) / float(n)
+    return float(np.max(np.abs(corr)))
+
+
 def fit_leace_eraser(
     representations: np.ndarray,
     labels: np.ndarray,
@@ -538,6 +561,9 @@ def evaluate_leace_out_of_sample(
         "holdout_cov_pre": _max_abs_cross_cov(x_te, y_te, classes.size),
         "holdout_cov_post_leace": _max_abs_cross_cov(x_te_leace, y_te, classes.size),
         "holdout_cov_post_random": _max_abs_cross_cov(x_te_rand, y_te, classes.size),
+        "holdout_max_corr_pre": _max_abs_cross_corr(x_te, y_te, classes.size),
+        "holdout_max_corr_post_leace": _max_abs_cross_corr(x_te_leace, y_te, classes.size),
+        "holdout_max_corr_post_random": _max_abs_cross_corr(x_te_rand, y_te, classes.size),
         "holdout_linear_acc_pre": _fit_eval_linear(x_tr, x_te),
         "holdout_linear_acc_post_leace": _fit_eval_linear(x_tr_leace, x_te_leace),
         "holdout_linear_acc_post_random": _fit_eval_linear(x_tr_rand, x_te_rand),
@@ -596,13 +622,15 @@ class DecoderHookController:
         self.patch_applied_count: int = 0
         self.patch_skipped_count: int = 0
         self._forward_call_counts: dict[int, int] = {}
+        self._leace_call_counts: dict[int, int] = {}
 
     def reset_pass_state(self) -> None:
-        """Reset per-generation forward counters and captured prefill states."""
+        """Reset per-generation forward counters (both audio-patch and LEACE) and captured prefill states."""
         self.captured.clear()
         self.patch_applied_count = 0
         self.patch_skipped_count = 0
         self._forward_call_counts.clear()
+        self._leace_call_counts.clear()
 
     @staticmethod
     def _unpack_output(output: Any) -> tuple[torch.Tensor, bool, tuple[Any, ...]]:
@@ -648,7 +676,7 @@ class DecoderHookController:
         token_slice: slice | None = None,
         first_pass_only: bool = False,
     ) -> "DecoderHookController":
-        leace_calls: dict[int, int] = {}
+        self._leace_call_counts.clear()
         for layer_idx, eraser in erasers_by_layer.items():
             module = self.layer_modules[int(layer_idx)]
 
@@ -661,8 +689,8 @@ class DecoderHookController:
                 slc: slice | None = token_slice,
                 once: bool = bool(first_pass_only),
             ) -> Any:
-                call_num = leace_calls.get(idx, 0)
-                leace_calls[idx] = call_num + 1
+                call_num = self._leace_call_counts.get(idx, 0)
+                self._leace_call_counts[idx] = call_num + 1
                 if once and call_num > 0:
                     return out
                 hidden, is_tup, tail = self._unpack_output(out)

@@ -113,45 +113,58 @@ def embed(args: argparse.Namespace) -> int:
             return
         pending = batch
         batch = []
-        with torch.inference_mode():
-            outputs = adapter.encode_batch(
-                [item["waveform"] for item in pending],
-                [int(item["sample_rate"]) for item in pending],
-                to_cpu=True,
-            )
-        if len(outputs) != len(pending):
-            raise RuntimeError(f"Adapter returned {len(outputs)} outputs for batch of {len(pending)}")
-        staged_means: list[torch.Tensor] = []
-        staged_records: list[dict[str, Any]] = []
-        local_layer_names = list(layer_names)
-        local_feature_dim = feature_dim
-        for item, output in zip(pending, outputs, strict=True):
-            sequence = output.sequence
-            if sequence.ndim != 3:
-                raise RuntimeError(f"Adapter returned {tuple(sequence.shape)}; expected [layers, frames, dim]")
-            if expected_layers and int(sequence.shape[0]) != expected_layers:
-                raise RuntimeError(
-                    f"{args.encoder} hidden-state layer count mismatch: got {int(sequence.shape[0])}, expected {expected_layers}"
+        try:
+            with torch.inference_mode():
+                outputs = adapter.encode_batch(
+                    [item["waveform"] for item in pending],
+                    [int(item["sample_rate"]) for item in pending],
+                    to_cpu=True,
                 )
-            out_names = [str(name) for name in output.layer_names]
-            if not local_layer_names:
-                local_layer_names = out_names
-            elif out_names != local_layer_names:
-                raise RuntimeError(
-                    f"{args.encoder} layer names changed from {local_layer_names} to {out_names}"
+            if len(outputs) != len(pending):
+                raise RuntimeError(f"Adapter returned {len(outputs)} outputs for batch of {len(pending)}")
+            staged_means: list[torch.Tensor] = []
+            staged_records: list[dict[str, Any]] = []
+            local_layer_names = list(layer_names)
+            local_feature_dim = feature_dim
+            for item, output in zip(pending, outputs, strict=True):
+                sequence = output.sequence
+                if sequence.ndim != 3:
+                    raise RuntimeError(f"Adapter returned {tuple(sequence.shape)}; expected [layers, frames, dim]")
+                if expected_layers and int(sequence.shape[0]) != expected_layers:
+                    raise RuntimeError(
+                        f"{args.encoder} hidden-state layer count mismatch: got {int(sequence.shape[0])}, expected {expected_layers}"
+                    )
+                out_names = [str(name) for name in output.layer_names]
+                if not local_layer_names:
+                    local_layer_names = out_names
+                elif out_names != local_layer_names:
+                    raise RuntimeError(
+                        f"{args.encoder} layer names changed from {local_layer_names} to {out_names}"
+                    )
+                current_dim = int(sequence.shape[2])
+                if local_feature_dim is None:
+                    local_feature_dim = current_dim
+                elif current_dim != local_feature_dim:
+                    raise RuntimeError(f"{args.encoder} feature dim changed from {local_feature_dim} to {current_dim}")
+                staged_means.append(normalize_layer_means(sequence))
+                staged_records.append({"utt_id": item["utt_id"], "speaker_id": item["speaker_id"]})
+            # Commit atomically only after the entire batch validates cleanly
+            layer_names = local_layer_names
+            feature_dim = local_feature_dim
+            means.extend(staged_means)
+            written_records.extend(staged_records)
+        except Exception as exc:
+            tb_txt = traceback.format_exc(limit=4)
+            for item in pending:
+                failures.append(
+                    {
+                        "utt_id": str(item.get("utt_id")),
+                        "speaker_id": str(item.get("speaker_id")),
+                        "error_type": exc.__class__.__name__,
+                        "error": f"batch_flush_failed: {exc}",
+                        "traceback": tb_txt,
+                    }
                 )
-            current_dim = int(sequence.shape[2])
-            if local_feature_dim is None:
-                local_feature_dim = current_dim
-            elif current_dim != local_feature_dim:
-                raise RuntimeError(f"{args.encoder} feature dim changed from {local_feature_dim} to {current_dim}")
-            staged_means.append(normalize_layer_means(sequence))
-            staged_records.append({"utt_id": item["utt_id"], "speaker_id": item["speaker_id"]})
-        # Commit atomically only after the entire batch validates cleanly
-        layer_names = local_layer_names
-        feature_dim = local_feature_dim
-        means.extend(staged_means)
-        written_records.extend(staged_records)
 
     try:
         for index, record in enumerate(selected, start=1):

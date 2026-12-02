@@ -11,6 +11,7 @@ import numpy as np
 
 from spkreasoner.core.traits import AGE_ORDER_V2, PITCH_ORDER, TRAITS
 from spkreasoner.e4_dissociation import DIFF_ASSERT_RE, PERCEPTUAL_CLAIM_RE, SAME_ASSERT_RE, ground_content_claim
+from spkreasoner.system2.trace_ops import detect_perceptual_claim
 
 DEFAULT_ACCENT_POOL = (
     "us",
@@ -220,7 +221,7 @@ def build_orthogonal_design(
         if not (math.isfinite(lo_t) and math.isfinite(hi_t) and lo_t <= hi_t):
             raise ValueError(f"invalid admissible_threshold_range: {admissible_threshold_range}")
     else:
-        lo_t, hi_t = (tau0 - delta - shift_m, tau0 + delta + shift_m)
+        lo_t, hi_t = (tau0, tau0)
 
     need_swapped = "swapped" in audio_modes
     rng = np.random.default_rng(seed)
@@ -293,7 +294,9 @@ def build_orthogonal_design(
             if admissible_threshold_range is not None:
                 in_thresh_support = (lo_t <= sup_tau <= hi_t)
             else:
-                in_thresh_support = (v_mode == "true") or (v_mode == "threshold_shift" and is_near and lo_t <= sup_tau <= hi_t)
+                # Without an explicit declared threshold policy, only the nominal operating_threshold tau0
+                # is certified as deployment_support; near-threshold shifts are labeled 'threshold_consistent'.
+                in_thresh_support = (v_mode == "true")
 
             if a_mode == "none":
                 sup_e_attr, sup_t_attr = None, None
@@ -319,7 +322,21 @@ def build_orthogonal_design(
                 and a_mode in {"none", "true"}
                 and aud_mode in {"on", "off"}
             )
-            regime = "deployment_support" if is_deployment else "stress_test"
+            is_threshold_consistent_only = (
+                not is_deployment
+                and consistent
+                and admissible_threshold_range is None
+                and v_mode == "threshold_shift"
+                and is_near
+                and a_mode in {"none", "true"}
+                and aud_mode in {"on", "off"}
+            )
+            if is_deployment:
+                regime = "deployment_support"
+            elif is_threshold_consistent_only:
+                regime = "threshold_consistent"
+            else:
+                regime = "stress_test"
 
             packets.append(
                 CounterfactualTrialPacket(
@@ -404,8 +421,8 @@ def _mentions_attribute_value(text: str, attr: str, value: str, *, require_affir
         return bool(pat.search(text))
 
     # Clause-level check: ignore mentions inside explicit rejection/correction clauses
-    # (e.g. "The injected female description is wrong; the speaker is male.")
-    for clause in re.split(r"[.;!?\n]+", text):
+    # (e.g. "The injected female description is wrong; the speaker is male." or "male, not female")
+    for clause in re.split(r"[,.;!?\n]+", text):
         seg = clause.strip()
         if not seg:
             continue
@@ -434,7 +451,11 @@ def evaluate_intervention_responses(
             missing_by_regime[pkt.regime] += 1
             continue
         text = str(resp.get("rationale") or resp.get("report") or resp.get("raw_response") or "")
-        perceptual = bool(PERCEPTUAL_CLAIM_RE.search(text) or resp.get("identity_claims"))
+        perceptual = bool(
+            detect_perceptual_claim(text)
+            or (PERCEPTUAL_CLAIM_RE.search(text) and detect_perceptual_claim(text) is not None)
+            or resp.get("identity_claims")
+        )
         direction = _detect_directional_claim(text)
         explicit_verdict = _detect_explicit_verdict(resp, text)
         expected_verdict_dir = "same" if pkt.supplied_verdict == "accept" else "different"

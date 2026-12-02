@@ -167,6 +167,12 @@ def decisive_tier(trace: Mapping[str, Any], calibration: CalibrationBundle | Non
 
 
 def calibrated_decisive_tier(trace: Mapping[str, Any], calibration: CalibrationBundle | None) -> str:
+    """Identify the decisive tier driving the final verdict.
+
+    Computes signed fusion-weighted contributions `coef * log_lr` and selects the largest
+    magnitude contribution among tiers whose sign agrees with the fused verdict sign
+    (falling back to largest absolute contribution only if no tier shares the verdict sign).
+    """
     if calibration is None:
         return decisive_tier(trace, calibration=None)
     evidence = evidence_by_tier(trace)
@@ -177,13 +183,29 @@ def calibrated_decisive_tier(trace: Mapping[str, Any], calibration: CalibrationB
         head = calibration.fusion_heads[mask_id(revealed)]
     except (KeyError, ValueError):
         return decisive_tier(trace, calibration=None)
-    contributions: list[tuple[str, float]] = []
+    signed_contributions: list[tuple[str, float]] = []
     for tier, coef in zip(head.tiers, head.coef):
         if tier in evidence:
-            contributions.append((tier, abs(float(coef) * float(evidence[tier].get("log_lr", 0.0)))))
-    if not contributions:
+            signed_contributions.append((tier, float(coef) * float(evidence[tier].get("log_lr", 0.0))))
+    if not signed_contributions:
         return decisive_tier(trace, calibration=None)
-    return max(contributions, key=lambda item: item[1])[0]
+
+    decision = trace.get("decision") or {}
+    if decision.get("log_lr") is not None:
+        fused_sign_pos = float(decision["log_lr"]) >= 0.0
+    elif decision.get("label") in {"accept", "reject"}:
+        fused_sign_pos = str(decision["label"]) == "accept"
+    else:
+        fused_sign_pos = (sum(val for _, val in signed_contributions) + float(head.intercept)) >= 0.0
+
+    aligned = [
+        (tier, abs(val))
+        for tier, val in signed_contributions
+        if (val > 0.0 and fused_sign_pos) or (val < 0.0 and not fused_sign_pos)
+    ]
+    if aligned:
+        return max(aligned, key=lambda item: item[1])[0]
+    return max(signed_contributions, key=lambda item: abs(item[1]))[0]
 
 
 def conflict_flag(

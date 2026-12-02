@@ -885,7 +885,9 @@ class ReferenceTraceableNarrator:
 
 
 def _verified_coverage_keys(packet: NarrationPacket) -> frozenset[str]:
-    """Verify claimed coverage keys are backed by non-empty rendered content in packet.report."""
+    """Verify claimed coverage keys are backed by structured numeric/label evidence in packet.report."""
+    import re as _re
+
     text = str(packet.report or "").strip()
     if not text:
         return frozenset()
@@ -894,17 +896,24 @@ def _verified_coverage_keys(packet: NarrationPacket) -> frozenset[str]:
     for key in packet.evidence_coverage_keys:
         if key.startswith("tier:"):
             parts = key.split(":")
-            tier = parts[1] if len(parts) > 1 else ""
-            if tier and tier.lower() in lowered:
+            tier = parts[1].lower() if len(parts) > 1 else ""
+            field_name = parts[2].lower() if len(parts) > 2 else ""
+            if tier and field_name == "score":
+                if _re.search(rf"\b{_re.escape(tier)}\b[^.\n]*?\bscore\s*[=:]?\s*[-+]?\d", lowered):
+                    verified.add(key)
+            elif tier and field_name == "log_lr":
+                if _re.search(rf"\b{_re.escape(tier)}\b[^.\n]*?\blog[-_\s]?lr\s*[=:]?\s*[-+]?\d", lowered):
+                    verified.add(key)
+            elif tier and _re.search(rf"\b{_re.escape(tier)}\b", lowered):
                 verified.add(key)
         elif key == "decision:label":
-            if "accept" in lowered or "reject" in lowered:
+            if _re.search(r"\b(?:yields|gives|verdict|decision|final)\b[^.\n]*?\b(?:accept|reject)\b", lowered):
                 verified.add(key)
         elif key == "decision:log_lr":
-            if "log-lr" in lowered or "llr" in lowered:
+            if _re.search(r"\bfused\s+log[-_\s]?lr\s*[=:]?\s*[-+]?\d", lowered):
                 verified.add(key)
         elif key == "decision:decisive_tier":
-            if "decisive" in lowered:
+            if _re.search(r"\bdecisive\s+tier\b[^.\n]*?\b(?:t1|t2|t3)\b", lowered):
                 verified.add(key)
         elif key == "conflict:residual_disclosure":
             if ("conflict" in lowered or "oppose" in lowered or "opposite" in lowered) and "residual" in lowered:
@@ -923,6 +932,9 @@ def compare_narrators_matched_coverage(
     """Compare narrators side-by-side over matched trials with content-verified evidence coverage."""
     req = frozenset(required_coverage_keys)
     if require_matched_trials and len(packets_by_narrator) >= 2:
+        counts = {name: len(pkts) for name, pkts in sorted(packets_by_narrator.items())}
+        if len(set(counts.values())) > 1:
+            raise ValueError(f"narrator packet counts do not match: {counts}")
         ref_name: str | None = None
         ref_ids: list[str] | None = None
         for name, packets in sorted(packets_by_narrator.items()):

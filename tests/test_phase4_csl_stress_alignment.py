@@ -124,6 +124,7 @@ def test_pillar2_positivity_regimes_threshold_shift_and_manipulation_checks() ->
         operating_threshold=0.0,
         near_threshold_delta=1.5,
         threshold_shift_margin=1.0,
+        admissible_threshold_range=(-2.5, 2.5),
         seed=42,
     )
     # Near-threshold threshold_shift stays in deployment_support; out-of-support threshold_shift moves to stress_test

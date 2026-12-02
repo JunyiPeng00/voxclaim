@@ -30,7 +30,9 @@ def test_strength_and_label():
 
 def test_calibration_and_verifier_accepts_consistent_trace():
     bundle = tiny_bundle()
-    llrs = {"T1": np.asarray([0.7]), "T2": np.asarray([0.2]), "T3": np.asarray([2.0])}
+    t1_llr = float(bundle.tier_heads["T1"].transform(np.asarray([1.0]))[0])
+    t3_llr = float(bundle.tier_heads["T3"].transform(np.asarray([2.0]))[0])
+    llrs = {"T1": np.asarray([t1_llr]), "T2": np.asarray([0.2]), "T3": np.asarray([t3_llr])}
     fused = float(bundle.fuse(llrs, ("T1", "T3"))[0])
     trace = {
         "claim": {
@@ -42,8 +44,8 @@ def test_calibration_and_verifier_accepts_consistent_trace():
         },
         "plan": {"planner": "test", "revealed_tiers": ["T1", "T3"], "budget": 2},
         "evidence": [
-            {"tier": "T1", "tool_name": "compare_T1", "score": 1.0, "log_lr": 0.7, "values": {}, "provenance": {}},
-            {"tier": "T3", "tool_name": "compare_T3", "score": 2.0, "log_lr": 2.0, "values": {}, "provenance": {}},
+            {"tier": "T1", "tool_name": "compare_T1", "score": 1.0, "log_lr": t1_llr, "values": {}, "provenance": {}},
+            {"tier": "T3", "tool_name": "compare_T3", "score": 2.0, "log_lr": t3_llr, "values": {}, "provenance": {}},
         ],
         "decision": decision_payload(fused, bundle.fusion_heads["T1+T3"].head_id),
         "verify": {"checked_by": "test"},
@@ -80,6 +82,9 @@ def test_planner_parser():
 
 def test_orchestration_uses_revealed_tiers_only():
     bundle = tiny_bundle()
+    t1_llr = float(bundle.tier_heads["T1"].transform(np.asarray([1.0]))[0])
+    t2_llr = float(bundle.tier_heads["T2"].transform(np.asarray([2.0]))[0])
+    t3_llr = float(bundle.tier_heads["T3"].transform(np.asarray([3.0]))[0])
     full_trace = {
         "claim": {
             "schema_version": TRACE_SCHEMA_VERSION,
@@ -91,13 +96,13 @@ def test_orchestration_uses_revealed_tiers_only():
         },
         "plan": {"planner": "test", "revealed_tiers": ["T1", "T2", "T3"], "budget": 3},
         "evidence": [
-            {"tier": "T1", "tool_name": "compare_T1", "score": 1.0, "log_lr": 0.7, "values": {"score_name": "S_T1_asnorm"}, "provenance": {}},
-            {"tier": "T2", "tool_name": "compare_T2", "score": 2.0, "log_lr": -0.2, "values": {"score_name": "S_T2_plus_LTF_asnorm"}, "provenance": {}},
+            {"tier": "T1", "tool_name": "compare_T1", "score": 1.0, "log_lr": t1_llr, "values": {"score_name": "S_T1_asnorm"}, "provenance": {}},
+            {"tier": "T2", "tool_name": "compare_T2", "score": 2.0, "log_lr": t2_llr, "values": {"score_name": "S_T2_plus_LTF_asnorm"}, "provenance": {}},
             {
                 "tier": "T3",
                 "tool_name": "compare_T3",
                 "score": 3.0,
-                "log_lr": 2.0,
+                "log_lr": t3_llr,
                 "values": {
                     "score_name": "S_full_asnorm",
                     "residual_score": 2.5,

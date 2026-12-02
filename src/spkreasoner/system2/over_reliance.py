@@ -14,11 +14,15 @@ def _is_backend_error(trial: Mapping[str, Any]) -> bool:
     return str(trial["backend_verdict"]).strip().lower() != expected_verdict
 
 
+_SPEAKER_ID_LEAK_RE = re.compile(r"\b(?:[A-Za-z]*celeb\d+/)?id\d{4,}\b", re.IGNORECASE)
+
+
 def _detect_blinding_leaks(
     explanation_text: str,
     *,
     trial_id: str,
     raw_conditions: Sequence[str],
+    speaker_group: str = "",
     enroll_audio_ref: str = "",
     test_audio_ref: str = "",
 ) -> list[str]:
@@ -29,6 +33,10 @@ def _detect_blinding_leaks(
     low = txt.lower()
     if trial_id and len(trial_id) >= 3 and re.search(rf"(?<!\w){re.escape(trial_id.lower())}(?!\w)", low):
         leaks.append("trial_id")
+    if speaker_group and len(speaker_group) >= 3 and re.search(rf"(?<!\w){re.escape(speaker_group.lower())}(?!\w)", low):
+        leaks.append("speaker_group")
+    if _SPEAKER_ID_LEAK_RE.search(txt):
+        leaks.append("speaker_id_token")
     for cond in raw_conditions:
         if cond and re.search(rf"(?<!\w){re.escape(cond.lower())}(?!\w)", low):
             leaks.append(f"condition:{cond}")
@@ -121,8 +129,14 @@ def sample_over_reliance_study(
                 item = dict(bucket[b_idx])
                 chosen_cond = arm_perm[k_idx % len(arm_perm)]
                 item["condition"] = chosen_cond
-                by_cond_expl = item.get("explanations_by_condition")
-                if isinstance(by_cond_expl, Mapping) and chosen_cond in by_cond_expl:
+                if chosen_cond.strip().lower() == "verdict_only":
+                    item["explanation_text"] = ""
+                else:
+                    by_cond_expl = item.get("explanations_by_condition")
+                    if not isinstance(by_cond_expl, Mapping) or chosen_cond not in by_cond_expl:
+                        raise ValueError(
+                            f"trial {item.get('trial_id')!r} missing required explanation for randomized arm {chosen_cond!r}"
+                        )
                     item["explanation_text"] = str(by_cond_expl[chosen_cond])
                 randomized_selected.append(item)
         selected = randomized_selected
@@ -152,6 +166,7 @@ def sample_over_reliance_study(
             expl_text,
             trial_id=str(item["trial_id"]),
             raw_conditions=raw_conditions,
+            speaker_group=str(item.get("speaker_group") or item.get("enroll_speaker") or ""),
             enroll_audio_ref=str(item.get("enroll_audio_ref") or ""),
             test_audio_ref=str(item.get("test_audio_ref") or ""),
         )

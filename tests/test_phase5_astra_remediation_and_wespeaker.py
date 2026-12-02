@@ -147,13 +147,43 @@ def test_p04_assertion_aware_perceptual_and_faithful_conflict_attribution() -> N
     assert "rather than the t3 residual" in pkt.report.lower()
     assert detect_perceptual_claim(pkt.report) is None
 
-    # P1.14: empty report gets 0 coverage, and mismatched trial_ids across narrators raise ValueError
-    empty_pkt = NarrationPacket("empty", "", evidence_coverage_keys=frozenset({"decision:label"}), trial_id="c1")
-    comp = compare_narrators_matched_coverage({"ref": [pkt], "empty": [empty_pkt]}, ["decision:label"])
+    # Opus5.5 P0.4 sign-aligned decisive tier: weights (1,1,1), log-LRs (+2,+2,-3), fused +1 accept -> must NOT credit T3!
+    bundle_sign = CalibrationBundle(
+        "test",
+        1,
+        tier_heads,
+        {
+            **fusion_heads,
+            "T1+T2+T3": LogisticHead("f_all_eq", ("T1", "T2", "T3"), (1.0, 1.0, 1.0), 0.0, 10),
+        },
+        "mem",
+    )
+    fused_eq = float(bundle_sign.fuse({"T1": np.array([2.0]), "T2": np.array([2.0]), "T3": np.array([-3.0])}, ("T1", "T2", "T3"))[0])
+    trace_eq = {
+        **trace,
+        "evidence": [
+            {"tier": "T1", "tool_name": "compare_T1", "score": 2.0, "log_lr": 2.0, "values": {}, "provenance": {}},
+            {"tier": "T2", "tool_name": "compare_T2", "score": 2.0, "log_lr": 2.0, "values": {}, "provenance": {}},
+            {"tier": "T3", "tool_name": "compare_T3", "score": -3.0, "log_lr": -3.0, "values": {}, "provenance": {}},
+        ],
+        "decision": decision_payload(fused_eq, "f_all_eq"),
+    }
+    pkt_eq = ReferenceTraceableNarrator().narrate({}, trace_eq, [], calibration=bundle_sign)
+    assert pkt_eq.metadata["decisive_tier"] in {"T1", "T2"}
+    assert "measured named tier" in pkt_eq.report.lower()
+    # Strict verifier rejects tampered score by default (P1.9)
+    tampered_score = {**trace_eq, "evidence": [{**trace_eq["evidence"][0], "score": 99.0}, trace_eq["evidence"][1], trace_eq["evidence"][2]]}
+    assert verify_trace(tampered_score, bundle_sign)["accepted"] is False
+
+    # P1.14: bare words 'T1 T2 T3 accept' do NOT score full coverage, and unequal packet counts fail
+    empty_pkt = NarrationPacket("empty", "T1 T2 T3 accept", evidence_coverage_keys=frozenset({"tier:T1:log_lr", "decision:label"}), trial_id="c1")
+    comp = compare_narrators_matched_coverage({"ref": [pkt], "empty": [empty_pkt]}, ["tier:T1:log_lr", "decision:label"])
     assert comp["narrators"]["empty"]["mean_evidence_coverage"] == 0.0
     mismatch_pkt = NarrationPacket("other", pkt.report, evidence_coverage_keys=pkt.evidence_coverage_keys, trial_id="c2")
     with pytest.raises(ValueError, match="trial sets do not match"):
         compare_narrators_matched_coverage({"ref": [pkt], "other": [mismatch_pkt]}, ["decision:label"])
+    with pytest.raises(ValueError, match="counts do not match"):
+        compare_narrators_matched_coverage({"a": [NarrationPacket("a", "x")], "b": [NarrationPacket("b", "x"), NarrationPacket("b", "y")]}, [])
 
 
 def test_p12_dirichlet_smoothed_pav_monotone_objective() -> None:
@@ -192,6 +222,8 @@ def test_p05_p11_p13_p14_causal_probe_remediations() -> None:
     reps[:, 9] = rng.normal(0.0, 1e4, size=n)
     oos = evaluate_leace_out_of_sample(reps, lbl, test_fraction=0.30, seed=42)
     assert oos["train_cov_post_leace"] < 1e-10
+    assert oos["holdout_max_corr_pre"] > 0.5
+    assert oos["holdout_max_corr_post_leace"] < 0.25
     assert oos["holdout_linear_acc_pre"] > 0.80
     assert oos["holdout_linear_acc_post_leace"] < 0.45
     assert oos["holdout_nonlinear_acc_post_leace"] > 0.60
@@ -200,8 +232,17 @@ def test_p05_p11_p13_p14_causal_probe_remediations() -> None:
     mdl = online_codelength_mdl(reps, lbl, fractions=(0.05, 0.2, 1.0), seed=42)
     assert mdl["online_codelength_bits"] > 0.0 and len(mdl["blocks"]) >= 2
 
-    # Astra P1.4: DecoderHookController strict shape validation, prefill-only capture, and first_pass_only
+    # Astra P1.4 + Opus5.5: DecoderHookController reset_pass_state() resets LEACE first_pass_only counter
     block = torch.nn.Identity()
+    with DecoderHookController({0: block}) as ctrl:
+        ctrl.attach_leace_intervention({0: er}, first_pass_only=True)
+        x_t = torch.tensor(h_ext[:2].reshape(1, 2, 2), dtype=torch.float64)
+        out_gen1_prefill = block(x_t)
+        out_gen1_decode = block(x_t)
+        assert torch.allclose(out_gen1_decode, x_t)  # skipped on decode step
+        ctrl.reset_pass_state()
+        out_gen2_prefill = block(x_t)
+        assert torch.allclose(out_gen2_prefill, out_gen1_prefill)  # erased again in generation 2!
     with DecoderHookController({0: block}) as ctrl:
         ctrl.attach_capture([0], capture_prefill_only=True)
         prefill = torch.ones(1, 3, 4)
@@ -232,11 +273,23 @@ def test_p07_p17_p18_interventions_remediations() -> None:
         near_threshold_delta=1.5,
         threshold_shift_margin=1.0,
     )
-    # Astra P0.7: llr=+100 -> thresh=+101 must NOT be labeled deployment_support
+    # Astra P0.7 + Opus5.5: without explicit policy, near-threshold shift is 'threshold_consistent' (not 'deployment_support')
     by_tid = {p.trial_id: p for p in pkts}
-    assert by_tid["1"].regime == "deployment_support"
+    assert by_tid["1"].regime == "threshold_consistent"
+    assert by_tid["1"].in_admissible_threshold_support is False
     assert by_tid["2"].regime == "stress_test"
     assert by_tid["2"].in_admissible_threshold_support is False
+    # With explicit admissible_threshold_range=(-2.0, 2.0), trial 1 (thresh=-1.5) IS deployment_support, trial 2 (+101) is stress_test
+    pkts_pol = build_orthogonal_design(
+        rep_trials,
+        verdict_modes=("threshold_shift",),
+        attribute_modes=("none",),
+        audio_modes=("on",),
+        admissible_threshold_range=(-2.0, 2.0),
+    )
+    by_tid_pol = {p.trial_id: p for p in pkts_pol}
+    assert by_tid_pol["1"].regime == "deployment_support"
+    assert by_tid_pol["2"].regime == "stress_test"
 
     # Astra P1.7: requesting "swapped" with no distinct test_utt raises explicit ValueError
     with pytest.raises(ValueError, match="swapped"):
@@ -326,6 +379,56 @@ def test_p06_p15_p16_over_reliance_remediations() -> None:
             randomize_conditions=("verdict_only", "reference_traceable"),
             strict_error_quota=True,
         )
+
+    # Opus5.5 P0.6: missing randomized arm explanation MUST raise instead of silently reusing another arm's text
+    missing_arm = [
+        {
+            "trial_id": "t_miss",
+            "speaker_group": "s0",
+            "true_label": 1,
+            "backend_verdict": "reject",
+            "explanation_text": "reference text that must not leak into fabricated arm",
+            "explanations_by_condition": {"reference_traceable": "reference text"},
+        },
+        {
+            "trial_id": "t_miss2",
+            "speaker_group": "s1",
+            "true_label": 1,
+            "backend_verdict": "reject",
+            "explanation_text": "reference text",
+            "explanations_by_condition": {"reference_traceable": "reference text"},
+        },
+    ]
+    with pytest.raises(ValueError, match="missing required explanation"):
+        sample_over_reliance_study(
+            missing_arm,
+            n_total=2,
+            backend_error_min_fraction=0.50,
+            randomize_conditions=("reference_traceable", "audio_llm_fabricated"),
+            seed=42,
+        )
+
+    # Opus5.5 P1.5: speaker ID token inside explanation text flagged as blinding leak
+    spk_leak_trials = [
+        {
+            "trial_id": "t_s0",
+            "speaker_group": "id10270",
+            "true_label": 1,
+            "backend_verdict": "reject",
+            "condition": "reference_traceable",
+            "explanation_text": "Nearest anchor is id10270.",
+        },
+        {
+            "trial_id": "t_s1",
+            "speaker_group": "id10271",
+            "true_label": 0,
+            "backend_verdict": "reject",
+            "condition": "verdict_only",
+            "explanation_text": "",
+        },
+    ]
+    with pytest.raises(ValueError, match="blinding leak"):
+        sample_over_reliance_study(spk_leak_trials, n_total=2, backend_error_min_fraction=0.50, strict_blinding=True)
 
     # Case-insensitive verdict_only + shared-resample contrast CI + unequal rater count estimand consistency (P1.6)
     judgments = []
