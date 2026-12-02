@@ -401,7 +401,7 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
     assert len(data) == 41_106
     assert data.endswith(b"\n") and b"\r" not in data and b"TBD" not in data
     assert hashlib.sha256(data).hexdigest() == (
-        "08097e1c811d5dea036e9e6227a9f406cb59ef970338febbd99c578f533cd88b"
+        "114520df512a1b8200f708e2e88cd4b7ea8123cb2f8c6b4f86057f821c983e35"
     )
     header, row_bytes = data.split(b"\n", 1)
     header += b"\n"
@@ -411,10 +411,10 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
     )
     assert len(row_bytes) == 40_848
     assert hashlib.sha256(row_bytes).hexdigest() == (
-        "733ad5995ddbc7ba71557256c7990ece4fbfd3b1e8c199ac05e171f3a6c35771"
+        "6409ddefe8ef7dcac8c65e96425bf095ae93a171771da36de92c726e26740719"
     )
     git_object = _git_blob_oid(data)
-    assert git_object == "92553526355658c741e14a259b1db5588c0288ce"
+    assert git_object == "00a82e40b6cdab29eacf723a878b2433de7e2f3d"
 
     parsed = list(csv.reader(io.StringIO(data.decode("utf-8"), newline=""), delimiter="\t"))
     assert tuple(parsed[0]) == SCHEMA

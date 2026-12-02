@@ -56,6 +56,19 @@ def load_kaldi_trials(path: Path | str) -> list[TrialSpec]:
     return trials
 
 
+def _parse_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s in {"1", "true", "yes", "y"}:
+        return True
+    if s in {"0", "false", "no", "n", ""}:
+        return False
+    return bool(default)
+
+
 def load_utterance_manifest(
     path: Path | str,
     *,
@@ -83,7 +96,7 @@ def load_utterance_manifest(
                     speaker_id=spk_id,
                     audio_path=aud,
                     corpus=str(row.get("corpus") or corpus),
-                    is_celebrity=bool(row.get("is_celebrity", is_celebrity)),
+                    is_celebrity=_parse_bool(row.get("is_celebrity"), is_celebrity),
                     metadata=meta,
                 )
             )
@@ -102,7 +115,7 @@ def load_utterance_manifest(
                         speaker_id=spk_id,
                         audio_path=aud,
                         corpus=str(row.get("corpus") or corpus),
-                        is_celebrity=bool(is_celebrity),
+                        is_celebrity=_parse_bool(row.get("is_celebrity"), is_celebrity),
                     )
                 )
         return records

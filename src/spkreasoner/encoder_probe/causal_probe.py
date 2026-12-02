@@ -215,8 +215,8 @@ def fit_leace_eraser(
     representations: np.ndarray,
     labels: np.ndarray,
     *,
-    eig_rel_tol: float = 1e-8,
-    svd_rel_tol: float = 1e-8,
+    eig_rel_tol: float = 1e-12,
+    svd_rel_tol: float = 1e-10,
 ) -> LEACEEraser:
     """Fit exact closed-form LEACE linear eraser guaranteeing Cov(P(H), Z) = 0."""
     h = np.asarray(representations, dtype=np.float64)
@@ -342,9 +342,20 @@ class DecoderHookController:
                 slc: slice = token_slice,
             ) -> Any:
                 hidden, is_tup, tail = self._unpack_output(out)
+                seq_len = int(hidden.shape[1])
+                start, stop, step = slc.indices(seq_len)
+                target_len = len(range(start, stop, step))
+                if target_len == 0:
+                    # Incremental KV-cache decode step outside the patched prompt span -> no-op
+                    return out
                 patched = hidden.clone()
                 src = donor_t.to(device=hidden.device, dtype=hidden.dtype)
-                patched[:, slc, :] = src[:, slc, :] if src.shape[1] == hidden.shape[1] else src
+                if src.shape[1] == seq_len:
+                    patched[:, slc, :] = src[:, slc, :]
+                elif src.shape[1] == target_len:
+                    patched[:, slc, :] = src
+                else:
+                    return out
                 return self._repack_output(patched, is_tup, tail)
 
             self._handles.append(module.register_forward_hook(_hook))

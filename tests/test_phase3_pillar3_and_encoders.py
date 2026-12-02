@@ -210,6 +210,14 @@ def test_pillar3_control_task_mdl_leace_and_decoder_hooks() -> None:
     sel_after = control_task_selectivity(erased, labels, n_splits=5, seed=606060)
     assert sel_after["true_accuracy"] < 0.40
 
+    # 3b. LEACE under massive-activation outlier channel (std 3e3 vs 0.1) still erases covariance
+    outlier_reps = reps.copy()
+    outlier_reps[:, 0] = rng.normal(0.0, 3000.0, size=labels.size)
+    er_out = fit_leace_eraser(outlier_reps, labels)
+    erased_out = er_out.erase_numpy(outlier_reps)
+    cov_out = ((erased_out - erased_out.mean(axis=0)).T @ (z - z.mean(axis=0))) / float(labels.size)
+    assert float(np.max(np.abs(cov_out))) < 1e-9
+
     # 4. DecoderHookController live capture, LEACE erasure, and audio-token patching on a 2-layer module
     class _ToyBlock(torch.nn.Module):
         def __init__(self, dim: int) -> None:
@@ -259,6 +267,11 @@ def test_pillar3_control_task_mdl_leace_and_decoder_hooks() -> None:
         out_patched = decoder(x_recip)
         assert torch.allclose(out_patched[:, 0:1, :], x_donor[:, 0:1, :], atol=1e-5)
         assert torch.allclose(out_patched[:, 1:2, :], x_recip[:, 1:2, :], atol=1e-5)
+        # Incremental KV-cache decode step (seq_len=1, slice outside range) is a safe no-op
+        ctrl.remove()
+        ctrl.attach_audio_token_patch({0: donor_l0}, token_slice=slice(5, 8))
+        x_step = torch.randn(1, 1, d)
+        assert torch.allclose(decoder(x_step), x_step)
 
 
 def test_pillar3_over_reliance_blind_export_and_fleiss_kappa() -> None:
@@ -284,6 +297,8 @@ def test_pillar3_over_reliance_blind_export_and_fleiss_kappa() -> None:
                 "backend_verdict": backend_v,
                 "condition": cond,
                 "explanation_text": f"Explanation {i}",
+                "enroll_audio_ref": f"vox1/id10{i:03d}/vidA/00001.wav",
+                "test_audio_ref": f"vox1/id10{i:03d}/vidB/00002.wav",
             }
         )
 
@@ -305,6 +320,10 @@ def test_pillar3_over_reliance_blind_export_and_fleiss_kappa() -> None:
         assert "trial_id" not in item
         assert "condition" not in item
         assert item["condition_code"].startswith("COND_")
+        if item["audio_listening_required"]:
+            assert item["enroll_audio_ref"].startswith("blind_audio/OR_")
+            assert "id10" not in item["enroll_audio_ref"]
+            assert "id10" not in item["test_audio_ref"]
 
     # Simulate raters: blindly trust fabricated explanations on errors (over-reliance = 1.0),
     # catch errors under reference_traceable (over-reliance = 0.0)

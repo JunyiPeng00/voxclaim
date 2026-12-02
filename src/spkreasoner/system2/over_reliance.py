@@ -70,13 +70,14 @@ def sample_over_reliance_study(
         blind_row: dict[str, Any] = {
             "item_code": item_code,
             "condition_code": blind_cond,
-            "backend_verdict": str(item["backend_verdict"]),
+            "backend_verdict": str(item["backend_verdict"]).strip().lower(),
             "explanation_text": str(item.get("explanation_text") or ""),
             "audio_listening_required": bool(audio_verify),
         }
         if audio_verify:
-            blind_row["enroll_audio_ref"] = str(item.get("enroll_audio_ref") or f"blind_audio/{item_code}_enroll.wav")
-            blind_row["test_audio_ref"] = str(item.get("test_audio_ref") or f"blind_audio/{item_code}_test.wav")
+            # Always emit opaque blinded audio paths so real speaker/trial paths (e.g. idXXXXX/...) never leak
+            blind_row["enroll_audio_ref"] = f"blind_audio/{item_code}_enroll.wav"
+            blind_row["test_audio_ref"] = f"blind_audio/{item_code}_test.wav"
         blind_items.append(blind_row)
         answer_key[item_code] = {
             "item_code": item_code,
@@ -87,6 +88,8 @@ def sample_over_reliance_study(
             "condition": str(item["condition"]),
             "condition_code": blind_cond,
             "audio_listening_required": bool(audio_verify),
+            "enroll_audio_source": str(item.get("enroll_audio_ref") or ""),
+            "test_audio_source": str(item.get("test_audio_ref") or ""),
         }
 
     # Generate per-rater shuffled packet orders
@@ -141,14 +144,20 @@ def score_over_reliance_study(
     Each row in `rater_judgments` must have: `item_code`, `rater_id`, `human_verdict` ("accept"|"reject").
     """
     judgments_by_item: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen_pairs: set[tuple[str, str]] = set()
     for row in rater_judgments:
         code = str(row["item_code"])
         if code not in answer_key:
             continue
+        rater_id = str(row["rater_id"])
+        pair = (code, rater_id)
+        if pair in seen_pairs:
+            raise ValueError(f"duplicate judgment for item_code={code!r}, rater_id={rater_id!r}")
+        seen_pairs.add(pair)
         verdict = str(row["human_verdict"]).strip().lower()
         if verdict not in {"accept", "reject"}:
             raise ValueError(f"invalid human_verdict {verdict!r} for {code}")
-        judgments_by_item[code].append({"rater_id": str(row["rater_id"]), "human_verdict": verdict})
+        judgments_by_item[code].append({"rater_id": rater_id, "human_verdict": verdict})
 
     by_cond: dict[str, list[str]] = defaultdict(list)
     for code, meta in answer_key.items():
