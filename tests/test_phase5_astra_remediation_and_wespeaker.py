@@ -211,9 +211,9 @@ def test_p05_p11_p13_p14_causal_probe_remediations() -> None:
     t_erased = er.erase_torch(torch.tensor(h_ext, dtype=torch.float64)).numpy()
     assert np.max(np.abs(t_erased[:, 0])) < 1e-12
 
-    # Astra P0.5: leak-free out-of-sample LEACE evaluation
+    # Astra P0.5 + Phase 6B: leak-free out-of-sample LEACE evaluation (disjoint 3-way split)
     rng = np.random.default_rng(11)
-    n, d = 240, 10
+    n, d = 1200, 10
     lbl = np.repeat([0, 1, 2, 3], n // 4)
     base = rng.normal(size=(n, d))
     base /= np.linalg.norm(base, axis=1, keepdims=True)
@@ -221,6 +221,7 @@ def test_p05_p11_p13_p14_causal_probe_remediations() -> None:
     reps[:, :4] += np.eye(4)[lbl] * 3.0
     reps[:, 9] = rng.normal(0.0, 1e4, size=n)
     oos = evaluate_leace_out_of_sample(reps, lbl, test_fraction=0.30, seed=42)
+    assert oos["probe_split_mode"] == "disjoint_3way"
     assert oos["train_cov_post_leace"] < 1e-10
     assert oos["holdout_max_corr_pre"] > 0.5
     assert oos["holdout_max_corr_post_leace"] < 0.25

@@ -197,18 +197,29 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    b1_parity = verify_b1_calibration_parity(args.frozen_outputs)
+    trace_ver = verify_traces_strict(args.frozen_outputs, max_traces=args.max_traces)
+    e4_audit = verify_e4_dissociation(args.frozen_outputs)
+    e5_parity = verify_e5_perlayer(args.frozen_outputs)
+    overall_pass = bool(
+        b1_parity.get("parity_exact_within_1e6", False)
+        and int(trace_ver.get("traces_checked", 0)) > 0
+        and int(trace_ver.get("strict_verify_pass", 0)) == int(trace_ver.get("traces_checked", 0))
+        and int(trace_ver.get("opposing_decisive_attributions", 0)) == 0
+    )
     payload = {
         "schema": "spkreasoner.bin.eval_v1_icassp.v1",
         "frozen_outputs": str(args.frozen_outputs),
-        "b1_calibration_parity": verify_b1_calibration_parity(args.frozen_outputs),
-        "b1_trace_strict_verification": verify_traces_strict(args.frozen_outputs, max_traces=args.max_traces),
-        "e4_dissociation_audit": verify_e4_dissociation(args.frozen_outputs),
-        "e5_perlayer_parity": verify_e5_perlayer(args.frozen_outputs),
+        "overall_pass": overall_pass,
+        "b1_calibration_parity": b1_parity,
+        "b1_trace_strict_verification": trace_ver,
+        "e4_dissociation_audit": e4_audit,
+        "e5_perlayer_parity": e5_parity,
     }
     if args.out_json is not None:
         write_json(args.out_json, payload)
     print(json.dumps(payload, indent=2, sort_keys=True))
-    return 0
+    return 0 if overall_pass else 1
 
 
 if __name__ == "__main__":

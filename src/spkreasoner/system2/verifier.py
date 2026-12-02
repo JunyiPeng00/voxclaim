@@ -56,14 +56,23 @@ def verify_trace(
         expected = float(calibration.fuse(llrs, tiers)[0])
         if not math.isfinite(expected) or not math.isfinite(observed):
             raise TraceValidationError(f"non_finite_fused_llr: expected={expected} observed={observed}")
-        ok = abs(observed - expected) <= float(atol)
+        expected_decision = "accept" if expected >= 0 else "reject"
+        observed_decision = str(trace["decision"]["label"])
+        within_tol = abs(observed - expected) <= float(atol)
+        decision_matches = expected_decision == observed_decision
+        ok = within_tol and decision_matches
+        err: str | None = None
+        if not within_tol:
+            err = "decision_inconsistent_with_fusion_head"
+        elif not decision_matches:
+            err = "decision_label_mismatch_with_expected_log_lr"
         return {
             "accepted": bool(ok),
             "expected_log_lr": expected,
             "observed_log_lr": observed,
-            "expected_decision": "accept" if expected >= 0 else "reject",
-            "observed_decision": str(trace["decision"]["label"]),
-            "error": None if ok else "decision_inconsistent_with_fusion_head",
+            "expected_decision": expected_decision,
+            "observed_decision": observed_decision,
+            "error": err,
         }
     except (TraceValidationError, KeyError, TypeError, ValueError) as exc:
         return {

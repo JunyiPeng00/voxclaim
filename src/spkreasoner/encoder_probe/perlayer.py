@@ -520,6 +520,7 @@ def curve_shape(rows: list[dict[str, Any]]) -> str:
 
 def summarize(args: argparse.Namespace) -> int:
     out_dir = resolve_output_dir(args.out_dir or DEFAULT_OUT_DIR)
+    summary_dir = resolve_output_dir(args.summary_dir) if getattr(args, "summary_dir", None) else out_dir
     encoders = list(args.encoders or MULTILAYER_ENCODERS)
     lines = [
         "# E5 Head-Free Per-Layer Encoder Probe",
@@ -582,10 +583,10 @@ def summarize(args: argparse.Namespace) -> int:
                 shape=item["shape"],
             )
         )
-    target = out_dir / "per_layer_summary.md"
+    target = summary_dir / "per_layer_summary.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    write_json(out_dir / "per_layer_summary.json", {"summary": summary, "missing": missing})
+    write_json(summary_dir / "per_layer_summary.json", {"summary": summary, "missing": missing})
     print(target.read_text(encoding="utf-8"), flush=True)
     return 0 if not missing else 2
 
@@ -621,6 +622,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     summary_parser = subparsers.add_parser("summarize")
     summary_parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    summary_parser.add_argument(
+        "--summary-dir",
+        type=Path,
+        default=None,
+        help="Optional separate output directory for per_layer_summary.{md,json} (keeps --out-dir strictly read-only).",
+    )
     summary_parser.add_argument("--encoders", nargs="*", choices=sorted(MULTILAYER_ENCODERS), default=list(MULTILAYER_ENCODERS))
     summary_parser.set_defaults(func=summarize)
     return parser

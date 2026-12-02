@@ -54,6 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval = sub.add_parser("score", help="Score model responses JSONL against intervention packets JSONL.")
     p_eval.add_argument("--packets-jsonl", type=Path, required=True)
     p_eval.add_argument("--responses-jsonl", type=Path, required=True)
+    p_eval.add_argument(
+        "--transcripts-jsonl",
+        type=Path,
+        default=None,
+        help="Optional ASR transcripts JSONL (utt_id, transcript) for lexical content-grounding audit.",
+    )
     p_eval.add_argument("--out-json", type=Path, default=None)
     return parser
 
@@ -89,7 +95,13 @@ def main(argv: list[str] | None = None) -> int:
 
     packets = [_packet_from_dict(r) for r in iter_jsonl(args.packets_jsonl)]
     responses = {str(r["packet_id"]): r for r in iter_jsonl(args.responses_jsonl)}
-    report = evaluate_intervention_responses(packets, responses)
+    transcripts: dict[str, str] | None = None
+    if args.transcripts_jsonl is not None:
+        transcripts = {
+            str(r["utt_id"]): str(r.get("transcript") or "")
+            for r in iter_jsonl(args.transcripts_jsonl)
+        }
+    report = evaluate_intervention_responses(packets, responses, transcripts=transcripts)
     if args.out_json is not None:
         write_json(args.out_json, report)
     print(json.dumps(report, indent=2, sort_keys=True))

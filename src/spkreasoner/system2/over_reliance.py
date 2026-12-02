@@ -269,13 +269,15 @@ def score_over_reliance_study(
     rater_judgments: Sequence[Mapping[str, Any]],
     *,
     bootstrap_reps: int = 500,
+    expected_num_raters: int | None = None,
     seed: int = 606060,
 ) -> dict[str, Any]:
     """Score human over-reliance on backend errors, appropriate reliance, and Fleiss' kappa.
 
     Uses the identical item-mean-weighted estimand for both point estimates and two-way crossed
-    speaker-cluster x rater bootstrap intervals, and computes shared-resample contrast CIs
-    relative to the `verdict_only` control arm (case-insensitive).
+    speaker-cluster x rater bootstrap intervals, computes shared-resample contrast CIs
+    relative to the `verdict_only` control arm (case-insensitive), and audits ALL planned
+    items and arms in `answer_key` so unrated items or missing arms are never silently dropped.
     """
     judgments_by_item: dict[str, list[dict[str, Any]]] = defaultdict(list)
     seen_pairs: set[tuple[str, str]] = set()
@@ -295,17 +297,24 @@ def score_over_reliance_study(
         judgments_by_item[code].append({"rater_id": rater_id, "human_verdict": verdict})
         all_raters_global.add(rater_id)
 
-    by_cond: dict[str, list[str]] = defaultdict(list)
+    planned_by_cond: dict[str, list[str]] = defaultdict(list)
+    rated_by_cond: dict[str, list[str]] = defaultdict(list)
     for code, meta in answer_key.items():
+        cond_name = str(meta["condition"])
+        planned_by_cond[cond_name].append(code)
         if code in judgments_by_item:
-            by_cond[str(meta["condition"])].append(code)
+            rated_by_cond[cond_name].append(code)
 
     rng = np.random.default_rng(seed)
     summary: dict[str, Any] = {}
     err_by_spk_per_cond: dict[str, dict[str, list[dict[str, float]]]] = {}
     all_err_speakers_global: set[str] = set()
+    missing_arms: list[str] = []
 
-    for cond, codes in sorted(by_cond.items()):
+    for cond, planned_codes in sorted(planned_by_cond.items()):
+        codes = rated_by_cond.get(cond, [])
+        if not codes:
+            missing_arms.append(cond)
         err_item_rates: list[float] = []
         err_by_spk: dict[str, list[dict[str, float]]] = defaultdict(list)
         ok_item_rates: list[float] = []
@@ -371,9 +380,16 @@ def score_over_reliance_study(
             if len(rater_counts) == 1 and next(iter(rater_counts)) >= 2 and kappa_rows
             else float("nan")
         )
-        expected_cells = len(codes) * len(raters_seen)
+        denom_raters = (
+            int(expected_num_raters)
+            if expected_num_raters is not None
+            else max(len(all_raters_global), len(raters_seen))
+        )
+        expected_cells = len(planned_codes) * denom_raters
         summary[cond] = {
+            "num_planned_items": len(planned_codes),
             "num_items": len(codes),
+            "num_unrated_items": len(planned_codes) - len(codes),
             "num_unique_speakers": len(speakers_seen),
             "num_error_speakers": len(err_by_spk),
             "num_raters": len(raters_seen),
@@ -390,7 +406,8 @@ def score_over_reliance_study(
 
     # Case-insensitive verdict_only lookup + shared-resample crossed contrast CI
     vo_key = next((k for k in sorted(summary) if k.strip().lower() == "verdict_only"), None)
-    if vo_key is not None and math.isfinite(float(summary[vo_key]["over_reliance_rate"])):
+    vo_available = bool(vo_key is not None and math.isfinite(float(summary[vo_key]["over_reliance_rate"])))
+    if vo_available and vo_key is not None:
         base_or = float(summary[vo_key]["over_reliance_rate"])
         shared_spks = sorted(all_err_speakers_global)
         shared_raters = sorted(all_raters_global)
@@ -407,7 +424,7 @@ def score_over_reliance_study(
             )
             if cond == vo_key:
                 block["delta_over_reliance_crossed_ci95"] = [0.0, 0.0]
-            elif shared_draws:
+            elif shared_draws and math.isfinite(rate):
                 diffs: list[float] = []
                 for s_spks, s_rats in shared_draws:
                     v_arm = _item_mean_for_crossed_resample(err_by_spk_per_cond[cond], s_spks, s_rats)
@@ -419,12 +436,21 @@ def score_over_reliance_study(
                     if diffs
                     else [float("nan"), float("nan")]
                 )
+            else:
+                block["delta_over_reliance_crossed_ci95"] = [float("nan"), float("nan")]
 
+    total_planned = len(answer_key)
+    total_rated = len(judgments_by_item)
     return {
         "schema": "spkreasoner.csl2.pillar3.over_reliance_results.v2",
         "scope_disclaimer": (
             "Measures controlled human decision over-reliance on benchmark errors; "
             "does not establish judicial/forensic likelihood-ratio validity."
         ),
+        "num_planned_items": total_planned,
+        "num_rated_items": total_rated,
+        "num_unrated_items": int(total_planned - total_rated),
+        "missing_arms": missing_arms,
+        "verdict_only_control_available": vo_available,
         "conditions": summary,
     }

@@ -479,16 +479,18 @@ def evaluate_leace_out_of_sample(
     labels: np.ndarray,
     *,
     test_fraction: float = 0.30,
+    probe_train_fraction: float | None = None,
     nonlinear_backend: str = "rbf_svc",
     c_reg: float = 1.0,
     seed: int = 606060,
 ) -> dict[str, Any]:
     """Leak-free out-of-sample evaluation of LEACE vs equal-rank random subspace erasure.
 
-    Splits representations and labels into stratified outer train/holdout partitions BEFORE
-    fitting LEACE or random controls, transforms both partitions with the frozen training erasers,
-    fits linear and nonlinear probes strictly on transformed training data, and evaluates on the
-    untouched holdout partition. Reports train and held-out cross-covariance plus L2 distortion.
+    By default (`probe_train_fraction=None`), performs a strict **3-way stratified split**
+    (`eraser_train` / `probe_train` / `holdout`) whenever every class has >= 2 non-holdout
+    samples so post-erasure linear and nonlinear probes are trained on a partition completely
+    disjoint from the LEACE eraser fit (avoiding the in-sample Cov=0 artifact). Set
+    `probe_train_fraction=0.0` to explicitly select the legacy 2-way shared-train split.
     """
     x = np.asarray(representations, dtype=np.float64)
     y_raw = np.asarray(labels).reshape(-1)
@@ -498,39 +500,76 @@ def evaluate_leace_out_of_sample(
         raise ValueError("representations must be finite")
     if not (0.05 <= float(test_fraction) <= 0.8):
         raise ValueError(f"test_fraction must lie in [0.05, 0.8], got {test_fraction}")
+    if probe_train_fraction is not None and not (0.0 <= float(probe_train_fraction) < 1.0 - float(test_fraction)):
+        raise ValueError(
+            f"probe_train_fraction must lie in [0.0, 1 - test_fraction), got {probe_train_fraction}"
+        )
     classes, y = np.unique(y_raw, return_inverse=True)
     if classes.size < 2:
         raise ValueError("evaluate_leace_out_of_sample requires at least 2 classes")
 
     rng = np.random.default_rng(seed)
-    train_idx_list: list[int] = []
+    eraser_idx_list: list[int] = []
+    probe_idx_list: list[int] = []
     test_idx_list: list[int] = []
+
+    use_three_way = probe_train_fraction is None or float(probe_train_fraction) > 0.0
+    if use_three_way:
+        min_rem = min(
+            int(np.sum(y == cls)) - max(1, int(round(int(np.sum(y == cls)) * float(test_fraction))))
+            for cls in range(classes.size)
+        )
+        if min_rem < 2:
+            if probe_train_fraction is not None:
+                raise ValueError(
+                    "each class needs >= 2 non-holdout samples for a disjoint 3-way eraser/probe/holdout split"
+                )
+            use_three_way = False
+
     for cls in range(classes.size):
         idx = np.flatnonzero(y == cls).copy()
         rng.shuffle(idx)
         n_te = max(1, int(round(idx.size * float(test_fraction))))
-        if idx.size - n_te < 1:
+        rem = idx.size - n_te
+        if rem < 1:
             raise ValueError(f"class {cls} has too few samples ({idx.size}) for train/holdout split")
         test_idx_list.extend(idx[:n_te].tolist())
-        train_idx_list.extend(idx[n_te:].tolist())
-    tr_idx = np.sort(np.asarray(train_idx_list, dtype=int))
-    te_idx = np.sort(np.asarray(test_idx_list, dtype=int))
+        rem_idx = idx[n_te:]
+        if use_three_way:
+            if probe_train_fraction is None:
+                n_probe = max(1, rem // 2)
+            else:
+                n_probe = max(1, min(rem - 1, int(round(idx.size * float(probe_train_fraction)))))
+            probe_idx_list.extend(rem_idx[:n_probe].tolist())
+            eraser_idx_list.extend(rem_idx[n_probe:].tolist())
+        else:
+            eraser_idx_list.extend(rem_idx.tolist())
 
-    x_tr, y_tr = x[tr_idx], y[tr_idx]
+    er_idx = np.sort(np.asarray(eraser_idx_list, dtype=int))
+    te_idx = np.sort(np.asarray(test_idx_list, dtype=int))
+    if use_three_way:
+        pr_idx = np.sort(np.asarray(probe_idx_list, dtype=int))
+        probe_split_mode = "disjoint_3way"
+    else:
+        pr_idx = er_idx
+        probe_split_mode = "shared_eraser_train"
+
+    x_er, y_er = x[er_idx], y[er_idx]
+    x_pr, y_pr = x[pr_idx], y[pr_idx]
     x_te, y_te = x[te_idx], y[te_idx]
 
-    leace = fit_leace_eraser(x_tr, y_tr)
-    rand_ctrl = fit_random_subspace_eraser(x_tr, leace.erased_rank, seed=seed)
+    leace = fit_leace_eraser(x_er, y_er)
+    rand_ctrl = fit_random_subspace_eraser(x_er, leace.erased_rank, seed=seed)
 
-    x_tr_leace = leace.erase_numpy(x_tr)
+    x_pr_leace = leace.erase_numpy(x_pr)
     x_te_leace = leace.erase_numpy(x_te)
-    x_tr_rand = rand_ctrl.erase_numpy(x_tr)
+    x_pr_rand = rand_ctrl.erase_numpy(x_pr)
     x_te_rand = rand_ctrl.erase_numpy(x_te)
 
     def _fit_eval_linear(tr_feat: np.ndarray, te_feat: np.ndarray) -> float:
         scaler = StandardScaler()
         clf = LogisticRegression(C=float(c_reg), max_iter=500, solver="lbfgs")
-        clf.fit(scaler.fit_transform(tr_feat), y_tr)
+        clf.fit(scaler.fit_transform(tr_feat), y_pr)
         return float(np.mean(clf.predict(scaler.transform(te_feat)) == y_te))
 
     def _fit_eval_nonlinear(tr_feat: np.ndarray, te_feat: np.ndarray) -> float:
@@ -541,7 +580,7 @@ def evaluate_leace_out_of_sample(
             clf = MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=500, random_state=int(seed))
         else:
             raise ValueError(f"unsupported nonlinear_backend: {nonlinear_backend!r}")
-        clf.fit(scaler.fit_transform(tr_feat), y_tr)
+        clf.fit(scaler.fit_transform(tr_feat), y_pr)
         return float(np.mean(clf.predict(scaler.transform(te_feat)) == y_te))
 
     def _rel_l2_distortion(orig: np.ndarray, mod: np.ndarray) -> float:
@@ -550,7 +589,10 @@ def evaluate_leace_out_of_sample(
 
     return {
         "schema": "spkreasoner.csl2.pillar3.leace_out_of_sample.v1",
-        "num_train": int(tr_idx.size),
+        "probe_split_mode": probe_split_mode,
+        "num_train": int(er_idx.size + (pr_idx.size if use_three_way else 0)),
+        "num_eraser_train": int(er_idx.size),
+        "num_probe_train": int(pr_idx.size),
         "num_holdout": int(te_idx.size),
         "num_classes": int(classes.size),
         "chance_accuracy": float(1.0 / classes.size),
@@ -564,10 +606,10 @@ def evaluate_leace_out_of_sample(
         "holdout_max_corr_pre": _max_abs_cross_corr(x_te, y_te, classes.size),
         "holdout_max_corr_post_leace": _max_abs_cross_corr(x_te_leace, y_te, classes.size),
         "holdout_max_corr_post_random": _max_abs_cross_corr(x_te_rand, y_te, classes.size),
-        "holdout_linear_acc_pre": _fit_eval_linear(x_tr, x_te),
-        "holdout_linear_acc_post_leace": _fit_eval_linear(x_tr_leace, x_te_leace),
-        "holdout_linear_acc_post_random": _fit_eval_linear(x_tr_rand, x_te_rand),
-        "holdout_nonlinear_acc_post_leace": _fit_eval_nonlinear(x_tr_leace, x_te_leace),
+        "holdout_linear_acc_pre": _fit_eval_linear(x_pr, x_te),
+        "holdout_linear_acc_post_leace": _fit_eval_linear(x_pr_leace, x_te_leace),
+        "holdout_linear_acc_post_random": _fit_eval_linear(x_pr_rand, x_te_rand),
+        "holdout_nonlinear_acc_post_leace": _fit_eval_nonlinear(x_pr_leace, x_te_leace),
         "holdout_rel_l2_distortion_leace": _rel_l2_distortion(x_te, x_te_leace),
         "holdout_rel_l2_distortion_random": _rel_l2_distortion(x_te, x_te_rand),
     }

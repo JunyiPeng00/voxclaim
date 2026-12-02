@@ -66,7 +66,8 @@ if [ "$stage" -le 3 ] && [ "$stop_stage" -ge 3 ]; then
 fi
 
 if [ "$stage" -le 4 ] && [ "$stop_stage" -ge 4 ]; then
-  echo "=== Stage 4 (ICASSP v1): E5 per-layer encoder probe summary ==="
+  echo "=== Stage 4 (ICASSP v1): E5 per-layer encoder probe summary (read-only on frozen outputs) ==="
   run_cmd python3 -m spkreasoner.encoder_probe.perlayer summarize \
-    --out-dir "$frozen_outputs/encoder_probe_perlayer"
+    --out-dir "$frozen_outputs/encoder_probe_perlayer" \
+    --summary-dir "$exp_dir/stage4_perlayer_summary"
 fi
