@@ -398,10 +398,10 @@ def _assert_legacy_index_state(
 
 def test_manifest_exact_and_matches_legacy_index() -> None:
     data = MANIFEST.read_bytes()
-    assert len(data) == 39_850
+    assert len(data) == 41_106
     assert data.endswith(b"\n") and b"\r" not in data and b"TBD" not in data
     assert hashlib.sha256(data).hexdigest() == (
-        "5c74c78d508a56cdfe5d404e5107d9043c9a8b8edd739294325801b43c57cc9c"
+        "08097e1c811d5dea036e9e6227a9f406cb59ef970338febbd99c578f533cd88b"
     )
     header, row_bytes = data.split(b"\n", 1)
     header += b"\n"
@@ -409,20 +409,20 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
     assert hashlib.sha256(header).hexdigest() == (
         "ae3aaaf7f204fed6a21d1b853bc13313a032c08550dd3556fb2a91049fabf227"
     )
-    assert len(row_bytes) == 39_592
+    assert len(row_bytes) == 40_848
     assert hashlib.sha256(row_bytes).hexdigest() == (
-        "1a424e1a781d7dc9c41cc7fe4ed77a107cbc359edad0eadce3de8d9bc3d0dfbe"
+        "733ad5995ddbc7ba71557256c7990ece4fbfd3b1e8c199ac05e171f3a6c35771"
     )
     git_object = _git_blob_oid(data)
-    assert git_object == "b93360699738d288eb89a66280fcab049739fa58"
+    assert git_object == "92553526355658c741e14a259b1db5588c0288ce"
 
     parsed = list(csv.reader(io.StringIO(data.decode("utf-8"), newline=""), delimiter="\t"))
     assert tuple(parsed[0]) == SCHEMA
     body = parsed[1:]
-    assert len(body) == 200
+    assert len(body) == 206
     assert all(len(row) == 18 and all(field != "" for field in row) for row in body)
     paths = [row[0] for row in body]
-    assert paths == sorted(paths) and len(set(paths)) == 200
+    assert paths == sorted(paths) and len(set(paths)) == 206
 
     raw_index = subprocess.run(
         ["git", "ls-files", "--stage", "-z"],

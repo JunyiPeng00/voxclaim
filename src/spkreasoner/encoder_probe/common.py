@@ -5,6 +5,7 @@ import os
 import random
 import socket
 import sys
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -92,7 +93,7 @@ def resolve_output_dir(value: str | Path | None = None) -> Path:
 def add_voxprofile_to_path(voxprofile_root: Path | None = None) -> None:
     root = resolve_voxprofile_root(voxprofile_root)
     src = root / "src"
-    if str(src) not in sys.path:
+    if src.exists() and str(src) not in sys.path:
         sys.path.insert(0, str(src))
 
 
@@ -157,9 +158,14 @@ def json_default(value: Any) -> Any:
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, default=json_default), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, default=json_default), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:

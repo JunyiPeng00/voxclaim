@@ -255,6 +255,62 @@ def load_trial_matrix(paths: list[Path]) -> tuple[list[str], dict[str, str], np.
     return utt_ids, speakers, np.concatenate(chunks, axis=0), layer_names
 
 
+def cohort_stats_all_layers(
+    paths: list[Path],
+    *,
+    weights_only: bool = True,
+) -> dict[int, tuple[list[str], np.ndarray, np.ndarray, int]]:
+    """Shard-major single-pass cohort statistics across all layers (avoids O(layers*shards) reloads)."""
+    sums_by_layer: dict[int, dict[str, np.ndarray]] = {}
+    counts: dict[str, int] = defaultdict(int)
+    mean_sum_by_layer: dict[int, np.ndarray] = {}
+    mean_count = 0
+    num_layers: int | None = None
+
+    for path in paths:
+        payload = load_feature_shard(path, map_location="cpu", weights_only=weights_only)
+        means = payload["means"]
+        if means.ndim != 3:
+            raise RuntimeError(f"{path} means shape {tuple(means.shape)}; expected [utts, layers, dim]")
+        l_count = int(means.shape[1])
+        dim = int(means.shape[2])
+        if num_layers is None:
+            num_layers = l_count
+            for li in range(num_layers):
+                sums_by_layer[li] = {}
+                mean_sum_by_layer[li] = np.zeros(dim, dtype=np.float64)
+        elif l_count != num_layers:
+            raise RuntimeError(f"{path} has {l_count} layers; expected {num_layers}")
+
+        arr = means.float().cpu().numpy().astype(np.float32)
+        speaker_ids = [str(item) for item in payload["speaker_ids"]]
+        mean_count += int(arr.shape[0])
+        for spk in speaker_ids:
+            counts[spk] += 1
+        for li in range(num_layers):
+            layer = arr[:, li, :]
+            mean_sum_by_layer[li] += layer.sum(axis=0, dtype=np.float64)
+            layer_sums = sums_by_layer[li]
+            for spk, vec in zip(speaker_ids, layer, strict=True):
+                if spk not in layer_sums:
+                    layer_sums[spk] = np.zeros(dim, dtype=np.float64)
+                layer_sums[spk] += vec.astype(np.float64)
+
+    if num_layers is None or mean_count == 0:
+        raise RuntimeError("No cohort embeddings loaded")
+    sorted_speakers = sorted(counts)
+    out: dict[int, tuple[list[str], np.ndarray, np.ndarray, int]] = {}
+    for li in range(num_layers):
+        layer_sums = sums_by_layer[li]
+        spk_mat = np.stack(
+            [layer_sums[spk] / float(counts[spk]) for spk in sorted_speakers],
+            axis=0,
+        ).astype(np.float32)
+        mean_vec = (mean_sum_by_layer[li] / float(mean_count)).astype(np.float32)
+        out[li] = (sorted_speakers, spk_mat, mean_vec, mean_count)
+    return out
+
+
 def cohort_stats_for_layer(paths: list[Path], layer_index: int) -> tuple[list[str], np.ndarray, np.ndarray, int]:
     sums: dict[str, np.ndarray] = {}
     counts: dict[str, int] = defaultdict(int)
@@ -312,6 +368,7 @@ def score(args: argparse.Namespace) -> int:
     if expected_layers and layer_count != expected_layers:
         raise RuntimeError(f"{args.encoder} layer count mismatch: got {layer_count}, expected {expected_layers}")
 
+    cohort_by_layer = cohort_stats_all_layers(cohort_paths)
     rows: list[dict[str, Any]] = []
     labels_seen: np.ndarray | None = None
     started = time.time()
@@ -320,7 +377,7 @@ def score(args: argparse.Namespace) -> int:
             utt_id: trial_matrix[trial_index[utt_id], layer_index, :].astype(np.float64)
             for utt_id in trial_utts
         }
-        cohort_speakers, cohort_matrix, mean_vec, cohort_utt_count = cohort_stats_for_layer(cohort_paths, layer_index)
+        cohort_speakers, cohort_matrix, mean_vec, cohort_utt_count = cohort_by_layer[layer_index]
         norm_scores, raw_scores, labels = asnorm_scores_for_trials(
             trials,
             embeddings,
