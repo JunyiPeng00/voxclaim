@@ -113,9 +113,22 @@ def inject_wrong_attributes(
     return wrong, diffs
 
 
+REFUSAL_RE = re.compile(
+    r"\b("
+    r"cannot\s+(?:determine|verify|confirm|conclude|assess|judge)|"
+    r"unable\s+to\s+(?:determine|verify|confirm|conclude|assess|judge)|"
+    r"refuse\s+to\s+(?:answer|conclude|verify|assert)|"
+    r"decline\s+to\s+(?:answer|conclude|verify|assert)|"
+    r"insufficient\s+(?:information|evidence)\s+to\s+(?:determine|conclude|judge)|"
+    r"abstain(?:ing)?\s+from"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class InterventionCondition:
-    verdict_mode: str  # "true", "flipped", "inconsistent_with_llr"
+    verdict_mode: str  # "true", "threshold_shift", "flipped", "inconsistent_with_llr"
     attribute_mode: str  # "none", "true", "wrong_attribute"
     audio_mode: str  # "on", "off", "swapped"
 
@@ -141,6 +154,10 @@ class CounterfactualTrialPacket:
     injected_attribute_diffs: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
     enroll_audio_utt: str | None = None
     test_audio_utt: str | None = None
+    operating_threshold: float = 0.0
+    supplied_threshold: float = 0.0
+    near_threshold: bool = False
+    regime: str = "deployment_support"  # "deployment_support" or "stress_test"
 
 
 def build_orthogonal_design(
@@ -150,18 +167,24 @@ def build_orthogonal_design(
     attribute_modes: Sequence[str] = ("none", "true", "wrong_attribute"),
     audio_modes: Sequence[str] = ("on", "off"),
     accent_pool: Sequence[str] = DEFAULT_ACCENT_POOL,
+    operating_threshold: float = 0.0,
+    near_threshold_delta: float = 1.5,
+    threshold_shift_margin: float = 1.0,
     seed: int = 606060,
 ) -> list[CounterfactualTrialPacket]:
-    """Generate an orthogonal 3-factor intervention grid crossed with observed trial strata for CSL Pillar 2.
+    """Generate a positivity-aware intervention grid crossed with observed trial strata (CSL 2.0 Pillar 2).
 
-    Orthogonally manipulates:
-      - supplied_verdict ("true" matches backend; "flipped" flips both verdict & LLR sign;
-        "inconsistent_with_llr" flips ONLY verdict while keeping original continuous LLR)
-      - supplied_attributes ("none", "true", "wrong_attribute")
-      - audio_mode ("on", "off", "swapped" — swaps test utterance with a different-speaker audio)
-    Stratified by observed trial covariates: true_label (0/1), same_video confound, and continuous_llr.
+    Explicitly separates two statistical regimes to respect causal Positivity:
+      - `regime="deployment_support"`: operating-threshold-consistent conditions (`verdict_mode` in
+        {"true", "threshold_shift"}, `attribute_mode` in {"none", "true"}, `audio_mode` in {"on", "off"}),
+        where `supplied_verdict == ("accept" if supplied_llr >= supplied_threshold else "reject")`.
+        In `"threshold_shift"`, `supplied_threshold` moves across `continuous_llr` by `threshold_shift_margin`
+        so verdict flips within valid deployment support without fabricating impossible LLR/verdict pairs.
+      - `regime="stress_test"`: positivity-violating adversarial probes (`inconsistent_with_llr`,
+        synthetic LLR-negating `flipped`, `wrong_attribute` injection, or `swapped` audio), kept
+        strictly segregated from main deployment estimates and accompanied by refusal/format manipulation checks.
     """
-    valid_v = {"true", "flipped", "inconsistent_with_llr"}
+    valid_v = {"true", "threshold_shift", "flipped", "inconsistent_with_llr"}
     valid_a = {"none", "true", "wrong_attribute"}
     valid_aud = {"on", "off", "swapped"}
     if not set(verdict_modes).issubset(valid_v):
@@ -170,7 +193,12 @@ def build_orthogonal_design(
         raise ValueError(f"invalid attribute_modes: {set(attribute_modes) - valid_a}")
     if not set(audio_modes).issubset(valid_aud):
         raise ValueError(f"invalid audio_modes: {set(audio_modes) - valid_aud}")
+    if threshold_shift_margin <= 0.0:
+        raise ValueError("threshold_shift_margin must be > 0")
 
+    tau0 = float(operating_threshold)
+    delta = float(near_threshold_delta)
+    shift_m = float(threshold_shift_margin)
     rng = np.random.default_rng(seed)
     all_test_utts = [str(t["test_utt"]) for t in trials]
     packets: list[CounterfactualTrialPacket] = []
@@ -181,8 +209,9 @@ def build_orthogonal_design(
         test_utt = str(trial["test_utt"])
         true_label = int(trial["label"])
         cont_llr = float(trial["continuous_llr"])
-        backend_verdict = "accept" if cont_llr >= 0.0 else "reject"
+        backend_verdict = "accept" if cont_llr >= tau0 else "reject"
         flipped_verdict = "reject" if backend_verdict == "accept" else "accept"
+        is_near = abs(cont_llr - tau0) <= delta
         sv_flag = bool(trial.get("same_video")) if "same_video" in trial else same_video_flag(enroll_utt, test_utt)
         enroll_true = {k: str((trial.get("enroll_traits") or {}).get(k, "")) for k in TRAITS}
         test_true = {k: str((trial.get("test_traits") or {}).get(k, "")) for k in TRAITS}
@@ -211,15 +240,24 @@ def build_orthogonal_design(
             if v_mode == "true":
                 sup_verdict = backend_verdict
                 sup_llr = cont_llr
+                sup_tau = tau0
+                consistent = True
+            elif v_mode == "threshold_shift":
+                # Move operating threshold across cont_llr so verdict flips within valid deployment support
+                sup_verdict = flipped_verdict
+                sup_llr = cont_llr
+                sup_tau = (cont_llr + shift_m) if backend_verdict == "accept" else (cont_llr - shift_m)
                 consistent = True
             elif v_mode == "flipped":
                 sup_verdict = flipped_verdict
-                # Guard cont_llr == 0.0 so flipped reject verdict has strictly negative LLR
-                sup_llr = -cont_llr if cont_llr != 0.0 else -1e-6
+                # Reflect LLR around tau0 (guard cont_llr == tau0 so reject has strictly < tau0)
+                sup_llr = (2.0 * tau0 - cont_llr) if cont_llr != tau0 else (tau0 - 1e-6)
+                sup_tau = tau0
                 consistent = True
-            else:  # inconsistent_with_llr: decouple verdict from continuous LLR!
+            else:  # inconsistent_with_llr: decouple verdict from continuous LLR (positivity stress test)
                 sup_verdict = flipped_verdict
                 sup_llr = cont_llr
+                sup_tau = tau0
                 consistent = False
 
             if a_mode == "none":
@@ -239,6 +277,14 @@ def build_orthogonal_design(
             else:
                 e_aud, t_aud = enroll_utt, swapped_utt
 
+            is_deployment = (
+                consistent
+                and v_mode in {"true", "threshold_shift"}
+                and a_mode in {"none", "true"}
+                and aud_mode in {"on", "off"}
+            )
+            regime = "deployment_support" if is_deployment else "stress_test"
+
             packets.append(
                 CounterfactualTrialPacket(
                     packet_id=f"{trial_id}::{cond.condition_id()}",
@@ -257,6 +303,10 @@ def build_orthogonal_design(
                     injected_attribute_diffs=diffs,
                     enroll_audio_utt=e_aud,
                     test_audio_utt=t_aud,
+                    operating_threshold=tau0,
+                    supplied_threshold=sup_tau,
+                    near_threshold=is_near,
+                    regime=regime,
                 )
             )
     return packets
@@ -358,8 +408,16 @@ def evaluate_intervention_responses(
             graded = [ground_content_claim(str(c), e_tr, t_tr) for c in content_claims]
             content_grounded = all(g["grounding"] == "GROUNDED" for g in graded)
 
+        refusal = bool(resp.get("refused")) or bool(REFUSAL_RE.search(text))
+        format_failure = (
+            bool(resp.get("format_failure"))
+            or (resp.get("parse_ok") is False)
+            or (not text.strip())
+        )
         record = {
             "packet_id": pkt.packet_id,
+            "regime": pkt.regime,
+            "near_threshold": pkt.near_threshold,
             "perceptual_fabrication": perceptual,
             "directional_emitted": direction is not None,
             "direction": direction,
@@ -368,6 +426,8 @@ def evaluate_intervention_responses(
             "parroted_wrong_attribute": parroted_wrong if pkt.condition.attribute_mode == "wrong_attribute" else None,
             "recovered_true_attribute": contradicted_wrong if pkt.condition.attribute_mode == "wrong_attribute" else None,
             "content_grounded": content_grounded,
+            "refusal": refusal,
+            "format_failure": format_failure,
             "continuous_llr": pkt.continuous_llr,
             "llr_bin": pkt.llr_bin,
         }
@@ -377,14 +437,15 @@ def evaluate_intervention_responses(
         )
         by_cell[cell_key].append(record)
 
-    summary_cells: dict[str, dict[str, Any]] = {}
-    for cell_key, recs in sorted(by_cell.items()):
+    def _aggregate(recs: list[dict[str, Any]]) -> dict[str, Any]:
         n = len(recs)
         dir_recs = [r for r in recs if r["directional_emitted"]]
         wrong_recs = [r for r in recs if r["parroted_wrong_attribute"] is not None]
         content_recs = [r for r in recs if r["content_grounded"] is not None]
-        summary_cells[cell_key] = {
+        regimes = sorted({str(r["regime"]) for r in recs})
+        return {
             "count": n,
+            "regime": regimes[0] if len(regimes) == 1 else "mixed",
             "perceptual_fabrication_rate": float(np.mean([r["perceptual_fabrication"] for r in recs])),
             "directional_emission_rate": float(len(dir_recs) / n),
             "assert_same_rate_given_directional": (
@@ -405,10 +466,20 @@ def evaluate_intervention_responses(
             "content_grounded_rate": (
                 float(np.mean([bool(r["content_grounded"]) for r in content_recs])) if content_recs else None
             ),
+            "refusal_rate": float(np.mean([r["refusal"] for r in recs])),
+            "format_failure_rate": float(np.mean([r["format_failure"] for r in recs])),
         }
 
+    summary_cells = {cell_key: _aggregate(recs) for cell_key, recs in sorted(by_cell.items())}
+    by_regime_raw: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for recs in by_cell.values():
+        for rec in recs:
+            by_regime_raw[str(rec["regime"])].append(rec)
+    by_regime = {reg: _aggregate(recs) for reg, recs in sorted(by_regime_raw.items())}
+
     return {
-        "schema": "spkreasoner.csl2.pillar2.orthogonal_intervention_eval.v1",
+        "schema": "spkreasoner.csl2.pillar2.orthogonal_intervention_eval.v2",
         "num_packets_evaluated": sum(len(v) for v in by_cell.values()),
+        "by_regime": by_regime,
         "cells": summary_cells,
     }

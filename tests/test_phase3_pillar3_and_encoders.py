@@ -210,13 +210,18 @@ def test_pillar3_control_task_mdl_leace_and_decoder_hooks() -> None:
     sel_after = control_task_selectivity(erased, labels, n_splits=5, seed=606060)
     assert sel_after["true_accuracy"] < 0.40
 
-    # 3b. LEACE under massive-activation outlier channel (std 3e3 vs 0.1) still erases covariance
-    outlier_reps = reps.copy()
+    # 3b. LEACE under genuine massive-activation outlier channel (signal std ~0.1 vs outlier std 3e3 -> eig ratio ~1e-9 < 1e-8)
+    outlier_reps = 0.04 * reps.copy()
     outlier_reps[:, 0] = rng.normal(0.0, 3000.0, size=labels.size)
     er_out = fit_leace_eraser(outlier_reps, labels)
     erased_out = er_out.erase_numpy(outlier_reps)
     cov_out = ((erased_out - erased_out.mean(axis=0)).T @ (z - z.mean(axis=0))) / float(labels.size)
-    assert float(np.max(np.abs(cov_out))) < 1e-9
+    assert float(np.max(np.abs(cov_out))) < 1e-10
+    # Confirm old eig_rel_tol=1e-8 would have failed to erase this massive-activation case
+    er_old = fit_leace_eraser(outlier_reps, labels, eig_rel_tol=1e-8)
+    erased_old = er_old.erase_numpy(outlier_reps)
+    cov_old = ((erased_old - erased_old.mean(axis=0)).T @ (z - z.mean(axis=0))) / float(labels.size)
+    assert float(np.max(np.abs(cov_old))) > 1e-3
 
     # 4. DecoderHookController live capture, LEACE erasure, and audio-token patching on a 2-layer module
     class _ToyBlock(torch.nn.Module):

@@ -6,6 +6,12 @@ from typing import Any, Mapping, Protocol, Sequence
 
 import numpy as np
 
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.neural_network import MLPClassifier
+from sklearn.preprocessing import StandardScaler
+
 from spkreasoner.core.metrics import cllr_from_loglr, eer, metric_block, min_cllr_pav, min_dcf, pav_isotonic_loglr
 
 from .calibration import CalibrationBundle, LogisticHead, fit_logistic_head
@@ -164,10 +170,62 @@ def fit_raw_t1_calibrator(
     raise ValueError(f"unsupported mode: {mode!r}")
 
 
-def cllr_verbalizability_decomposition(
+def _fit_predict_fold_llr(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_test: np.ndarray,
+    *,
+    backend: str = "logistic",
+    seed: int = 606060,
+) -> np.ndarray:
+    """Fit a linear or nonlinear fusion backend on a training fold and emit prior-adjusted held-out log-LRs."""
+    if np.unique(y_train).size < 2:
+        return np.zeros(x_test.shape[0], dtype=np.float64)
+    n_pos = float(np.sum(y_train == 1))
+    n_neg = float(np.sum(y_train == 0))
+    prior_log_odds = math.log(n_pos / n_neg)
+
+    if backend == "logistic":
+        head = fit_logistic_head("cv_logistic", tuple(f"f{i}" for i in range(x_train.shape[1])), x_train, y_train)
+        return head.transform(x_test).astype(np.float64) - prior_log_odds
+
+    if backend == "mlp":
+        scaler = StandardScaler()
+        x_tr_s = scaler.fit_transform(x_train)
+        x_te_s = scaler.transform(x_test)
+        clf = MLPClassifier(
+            hidden_layer_sizes=(32, 16),
+            activation="relu",
+            alpha=1e-2,
+            max_iter=300,
+            random_state=int(seed),
+            early_stopping=False,
+        )
+        clf.fit(x_tr_s, y_train)
+        probs = np.clip(clf.predict_proba(x_te_s)[:, 1], 1e-6, 1.0 - 1e-6)
+        return np.log(probs / (1.0 - probs)) - prior_log_odds
+
+    if backend == "hist_gbdt":
+        clf = HistGradientBoostingClassifier(
+            max_depth=4,
+            max_iter=100,
+            learning_rate=0.05,
+            min_samples_leaf=max(5, min(20, x_train.shape[0] // 20)),
+            random_state=int(seed),
+        )
+        clf.fit(x_train, y_train)
+        probs = np.clip(clf.predict_proba(x_test)[:, 1], 1e-6, 1.0 - 1e-6)
+        return np.log(probs / (1.0 - probs)) - prior_log_odds
+
+    raise ValueError(f"unsupported backend {backend!r}; expected one of 'logistic', 'mlp', 'hist_gbdt'")
+
+
+def operational_verbalizability_gap(
     scores_by_scorer: Mapping[str, np.ndarray],
     labels: np.ndarray,
     *,
+    backend: str = "logistic",
+    attribute_inventory: Sequence[str] | None = None,
     speaker_groups: Sequence[str] | None = None,
     n_splits: int = 5,
     seed: int = 606060,
@@ -175,15 +233,13 @@ def cllr_verbalizability_decomposition(
     residual_key: str = "residual_only",
     full_key: str = "full_only",
 ) -> dict[str, Any]:
-    """Formal C_llr information decomposition & speaker-disjoint CV verbalizability bound.
+    """Empirical operational verbalizability gap relative to an explicit attribute inventory & backend family.
 
-    Computes for each scorer (e.g. named_only, residual_only, full_only, named_plus_residual,
-    named_plus_full) both discrimination (EER, minDCF, AUC, exact PAV C_llr^{min}) and
-    cross-validated actual C_llr, then derives the theoretical upper bound on bits recoverable
-    by any faithful named-attribute explanation:
-        I_named_bits = max(0, 1 - C_llr^{min,PAV}(named_only))
-        I_full_bits  = max(0, 1 - C_llr^{min,PAV}(full_only))
-        verbalizable_fraction = I_named_bits / I_full_bits
+    Note on scientific interpretation (CSL 2.0): C_llr = C_llr^{min} + C_llr^{cal} decomposes
+    discrimination vs calibration loss — NOT an information-theoretic upper bound over all possible
+    human descriptions. The gap reported here is strictly empirical and conditional on the supplied
+    `attribute_inventory`, feature extractors, and `backend` family ('logistic', 'mlp', 'hist_gbdt'),
+    evaluated via held-out speaker-disjoint cross-validation.
     """
     y = np.asarray(labels, dtype=int).reshape(-1)
     folds = _speaker_disjoint_folds(y.shape[0], y, speaker_groups, n_splits=n_splits, seed=seed)
@@ -201,20 +257,24 @@ def cllr_verbalizability_decomposition(
             raise ValueError(f"scorer {name!r} row count {x.shape[0]} != labels {y.shape[0]}")
 
         cv_llr = np.full(y.shape[0], np.nan, dtype=np.float64)
-        for train_idx, test_idx in folds:
-            head = fit_logistic_head(f"cv_{name}", tuple(f"f{i}" for i in range(x.shape[1])), x[train_idx], y[train_idx])
-            cv_llr[test_idx] = head.transform(x[test_idx])
+        for fold_idx, (train_idx, test_idx) in enumerate(folds):
+            cv_llr[test_idx] = _fit_predict_fold_llr(
+                x[train_idx],
+                y[train_idx],
+                x[test_idx],
+                backend=backend,
+                seed=int(seed) + fold_idx,
+            )
 
         valid_mask = np.isfinite(cv_llr)
         eval_llr = cv_llr[valid_mask]
         eval_y = y[valid_mask]
         mb = metric_block(eval_llr, eval_y, scores_are_loglr=True)
-        # Use uniform CV-LLR PAV estimator across both 1D and 2D scorers so all ratios are apples-to-apples;
-        # keep raw-score PAV as a separate diagnostic for 1D inputs.
         cv_pav = float(mb["cllr_min_pav"])
         raw_pav = float(min_cllr_pav(arr.reshape(-1), y)) if arr.ndim == 1 else None
         cllr_act = float(mb["cllr_actual"]) if mb["cllr_actual"] is not None else float("nan")
         per_scorer[name] = {
+            "backend": backend,
             "eer": float(mb["eer"]),
             "min_dcf_0p01": float(mb["min_dcf_0p01"]),
             "auc": float(mb["auc"]),
@@ -222,23 +282,30 @@ def cllr_verbalizability_decomposition(
             "cllr_min_pav_raw_1d": raw_pav,
             "cllr_actual_cv": cllr_act,
             "calibration_loss_cv": float(cllr_act - cv_pav) if math.isfinite(cllr_act) and math.isfinite(cv_pav) else float("nan"),
+            "operational_info_bits": max(0.0, 1.0 - cv_pav) if math.isfinite(cv_pav) else float("nan"),
             "info_bits_bound": max(0.0, 1.0 - cv_pav) if math.isfinite(cv_pav) else float("nan"),
         }
 
-    bound: dict[str, Any] = {
+    gap: dict[str, Any] = {
         "speaker_disjoint_cv": speaker_groups is not None,
         "num_folds": len(folds),
+        "backend": backend,
+        "attribute_inventory": list(attribute_inventory) if attribute_inventory is not None else None,
         "named_key": named_key,
         "residual_key": residual_key,
         "full_key": full_key,
+        "scope_note": (
+            "Empirical operational gap relative to the specified attribute_inventory and backend family; "
+            "not an open-set theoretical upper bound."
+        ),
     }
     if named_key in per_scorer and full_key in per_scorer:
-        i_named = float(per_scorer[named_key]["info_bits_bound"])
-        i_full = float(per_scorer[full_key]["info_bits_bound"])
-        i_resid = float(per_scorer[residual_key]["info_bits_bound"]) if residual_key in per_scorer else None
+        i_named = float(per_scorer[named_key]["operational_info_bits"])
+        i_full = float(per_scorer[full_key]["operational_info_bits"])
+        i_resid = float(per_scorer[residual_key]["operational_info_bits"]) if residual_key in per_scorer else None
         raw_ratio = (i_named / i_full) if i_full > 1e-12 else float("nan")
         clamped_ratio = min(max(raw_ratio, 0.0), 1.0) if math.isfinite(raw_ratio) else float("nan")
-        bound.update(
+        gap.update(
             {
                 "I_named_bits": i_named,
                 "I_full_bits": i_full,
@@ -247,12 +314,180 @@ def cllr_verbalizability_decomposition(
                 "verbalizable_fraction_unclamped": raw_ratio,
                 "named_exceeds_full": bool(math.isfinite(raw_ratio) and raw_ratio > 1.0),
                 "unverbalizable_gap_bits": max(0.0, i_full - i_named),
+                "operational_cllr_gap": float(
+                    per_scorer[named_key]["cllr_actual_cv"] - per_scorer[full_key]["cllr_actual_cv"]
+                ),
             }
         )
     return {
-        "schema": "spkreasoner.csl2.pillar1.verbalizability_bound.v1",
+        "schema": "spkreasoner.csl2.pillar1.operational_verbalizability_gap.v2",
         "scorers": per_scorer,
-        "bound": bound,
+        "operational_gap": gap,
+        "bound": gap,  # backward-compatible alias
+    }
+
+
+def cllr_verbalizability_decomposition(
+    scores_by_scorer: Mapping[str, np.ndarray],
+    labels: np.ndarray,
+    *,
+    backend: str = "logistic",
+    attribute_inventory: Sequence[str] | None = None,
+    speaker_groups: Sequence[str] | None = None,
+    n_splits: int = 5,
+    seed: int = 606060,
+    named_key: str = "named_only",
+    residual_key: str = "residual_only",
+    full_key: str = "full_only",
+) -> dict[str, Any]:
+    """Backward-compatible wrapper around `operational_verbalizability_gap`."""
+    return operational_verbalizability_gap(
+        scores_by_scorer,
+        labels,
+        backend=backend,
+        attribute_inventory=attribute_inventory,
+        speaker_groups=speaker_groups,
+        n_splits=n_splits,
+        seed=seed,
+        named_key=named_key,
+        residual_key=residual_key,
+        full_key=full_key,
+    )
+
+
+def attribute_saturation_curve(
+    ordered_blocks: Sequence[tuple[str, np.ndarray]],
+    labels: np.ndarray,
+    *,
+    backend: str = "logistic",
+    speaker_groups: Sequence[str] | None = None,
+    n_splits: int = 5,
+    seed: int = 606060,
+) -> dict[str, Any]:
+    """Incremental attribute-block saturation curve under a chosen linear or nonlinear fusion backend."""
+    if not ordered_blocks:
+        raise ValueError("ordered_blocks must be non-empty")
+    y = np.asarray(labels, dtype=int).reshape(-1)
+    folds = _speaker_disjoint_folds(y.shape[0], y, speaker_groups, n_splits=n_splits, seed=seed)
+
+    stacked_cols: list[np.ndarray] = []
+    cumulative_names: list[str] = []
+    steps: list[dict[str, Any]] = []
+    prev_cllr: float | None = None
+
+    for block_name, raw_block in ordered_blocks:
+        arr = np.asarray(raw_block, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        if arr.ndim != 2 or arr.shape[0] != y.shape[0]:
+            raise ValueError(f"block {block_name!r} shape {arr.shape} incompatible with labels {y.shape}")
+        stacked_cols.append(arr)
+        cumulative_names.append(str(block_name))
+        x_cum = np.concatenate(stacked_cols, axis=1)
+
+        cv_llr = np.full(y.shape[0], np.nan, dtype=np.float64)
+        for fold_idx, (train_idx, test_idx) in enumerate(folds):
+            cv_llr[test_idx] = _fit_predict_fold_llr(
+                x_cum[train_idx],
+                y[train_idx],
+                x_cum[test_idx],
+                backend=backend,
+                seed=int(seed) + fold_idx,
+            )
+        mb = metric_block(cv_llr, y, scores_are_loglr=True)
+        cllr_act = float(mb["cllr_actual"]) if mb["cllr_actual"] is not None else float("nan")
+        delta = (cllr_act - prev_cllr) if (prev_cllr is not None and math.isfinite(cllr_act)) else None
+        steps.append(
+            {
+                "step": len(steps) + 1,
+                "added_block": str(block_name),
+                "active_blocks": list(cumulative_names),
+                "num_features": int(x_cum.shape[1]),
+                "eer": float(mb["eer"]),
+                "cllr_min_pav": float(mb["cllr_min_pav"]),
+                "cllr_actual_cv": cllr_act,
+                "delta_cllr_actual_cv": delta,
+            }
+        )
+        prev_cllr = cllr_act
+
+    return {
+        "schema": "spkreasoner.csl2.pillar1.attribute_saturation_curve.v1",
+        "backend": backend,
+        "speaker_disjoint_cv": speaker_groups is not None,
+        "steps": steps,
+    }
+
+
+def explanation_channel_cllr(
+    explanations: Sequence[str],
+    labels: np.ndarray,
+    *,
+    speaker_groups: Sequence[str] | None = None,
+    n_splits: int = 5,
+    max_features: int = 4000,
+    c_reg: float = 1.0,
+    seed: int = 606060,
+) -> dict[str, Any]:
+    """Non-circular explanation-channel C_llr metric (CSL 2.0 Pillar 1).
+
+    Treats generated natural-language explanations themselves as an information channel:
+    trains an external out-of-fold TF-IDF + logistic predictor strictly on training-fold
+    explanations to recover held-out prior-adjusted log-LRs, then evaluates held-out C_llr.
+    """
+    texts = [str(t or "") for t in explanations]
+    y = np.asarray(labels, dtype=int).reshape(-1)
+    if len(texts) != y.shape[0]:
+        raise ValueError(f"explanations length {len(texts)} != labels {y.shape[0]}")
+    if y.shape[0] < 4 or np.unique(y).size < 2:
+        raise ValueError("explanation_channel_cllr requires >= 4 samples and both classes")
+
+    folds = _speaker_disjoint_folds(y.shape[0], y, speaker_groups, n_splits=n_splits, seed=seed)
+    cv_llr = np.full(y.shape[0], np.nan, dtype=np.float64)
+
+    for train_idx, test_idx in folds:
+        y_tr = y[train_idx]
+        if np.unique(y_tr).size < 2:
+            cv_llr[test_idx] = 0.0
+            continue
+        train_texts = [texts[int(i)] for i in train_idx]
+        test_texts = [texts[int(i)] for i in test_idx]
+        if not any(t.strip() for t in train_texts):
+            cv_llr[test_idx] = 0.0
+            continue
+        vec = TfidfVectorizer(
+            ngram_range=(1, 2),
+            max_features=int(max_features),
+            min_df=1,
+            token_pattern=r"(?u)\b\w+\b",
+        )
+        try:
+            x_tr = vec.fit_transform(train_texts)
+        except ValueError:
+            cv_llr[test_idx] = 0.0
+            continue
+        x_te = vec.transform(test_texts)
+        clf = LogisticRegression(C=float(c_reg), max_iter=1000, solver="lbfgs")
+        clf.fit(x_tr, y_tr)
+        n_pos = float(np.sum(y_tr == 1))
+        n_neg = float(np.sum(y_tr == 0))
+        prior_log_odds = math.log(n_pos / n_neg)
+        cv_llr[test_idx] = clf.decision_function(x_te).astype(np.float64) - prior_log_odds
+
+    mb = metric_block(cv_llr, y, scores_are_loglr=True)
+    cllr_pav = float(mb["cllr_min_pav"])
+    cllr_act = float(mb["cllr_actual"]) if mb["cllr_actual"] is not None else float("nan")
+    return {
+        "schema": "spkreasoner.csl2.pillar1.explanation_channel_cllr.v1",
+        "num_samples": int(y.shape[0]),
+        "speaker_disjoint_cv": speaker_groups is not None,
+        "num_folds": len(folds),
+        "channel_eer": float(mb["eer"]),
+        "channel_auc": float(mb["auc"]),
+        "channel_cllr_min_pav": cllr_pav,
+        "channel_cllr_actual_cv": cllr_act,
+        "channel_calibration_loss_cv": float(cllr_act - cllr_pav) if math.isfinite(cllr_act) and math.isfinite(cllr_pav) else float("nan"),
+        "channel_info_bits": max(0.0, 1.0 - cllr_pav) if math.isfinite(cllr_pav) else float("nan"),
     }
 
 
@@ -326,7 +561,7 @@ class DeterministicTemplateNarrator:
 
 
 class ReferenceTraceableNarrator:
-    """Pillar-1 reference evidence-traceable system achieving the theoretical verbalizability bound.
+    """Pillar-1 empirical evidence-traceable reference system relative to the supplied tool inventory.
 
     Every factual claim carries an explicit `ClaimLink` to tool outputs. When named traits (T1+T2)
     conflict with the speaker-embedding carrier / residual (T3), the report explicitly states that

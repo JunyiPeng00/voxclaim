@@ -7,7 +7,9 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import torch
 from sklearn.linear_model import LogisticRegression
+from sklearn.neural_network import MLPClassifier
 from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
 
 
 def _stratified_k_folds(labels: np.ndarray, n_splits: int, seed: int) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -267,6 +269,134 @@ def fit_leace_eraser(
     return LEACEEraser(mean_h=mean_h, proj_matrix=proj, erased_rank=rank)
 
 
+def fit_random_subspace_eraser(
+    representations: np.ndarray,
+    rank: int,
+    *,
+    seed: int = 606060,
+) -> LEACEEraser:
+    """Equal-rank random-direction orthogonal erasure control matched to a LEACE eraser's rank.
+
+    Samples an orthonormal basis of dimension `rank` inside the span of centered `representations`
+    and projects it out, providing a matched-rank control for distortion, WER, and PPL checks.
+    """
+    h = np.asarray(representations, dtype=np.float64)
+    if h.ndim != 2 or h.shape[0] < 2:
+        raise ValueError("fit_random_subspace_eraser requires a 2D array with >= 2 samples")
+    if np.any(~np.isfinite(h)):
+        raise ValueError("representations must be finite")
+    r = int(rank)
+    d = int(h.shape[1])
+    mean_h = h.mean(axis=0)
+    if r <= 0:
+        return LEACEEraser(mean_h=mean_h, proj_matrix=np.eye(d, dtype=np.float64), erased_rank=0)
+    if r >= d:
+        return LEACEEraser(mean_h=mean_h, proj_matrix=np.zeros((d, d), dtype=np.float64), erased_rank=d)
+    rng = np.random.default_rng(seed)
+    hc = h - mean_h
+    _u, s, vt = np.linalg.svd(hc, full_matrices=False)
+    support_dim = int(np.sum(s > float(s[0]) * 1e-12)) if s.size and float(s[0]) > 0.0 else 0
+    eff_r = min(r, support_dim)
+    if eff_r == 0:
+        return LEACEEraser(mean_h=mean_h, proj_matrix=np.eye(d, dtype=np.float64), erased_rank=0)
+    basis_support = vt[:support_dim].T  # [D, support_dim]
+    rand_mat = rng.normal(size=(support_dim, eff_r))
+    q_rand, _ = np.linalg.qr(rand_mat, mode="reduced")
+    u_r = basis_support @ q_rand  # [D, eff_r], orthonormal columns
+    proj = np.eye(d, dtype=np.float64) - u_r @ u_r.T
+    return LEACEEraser(mean_h=mean_h, proj_matrix=proj, erased_rank=eff_r)
+
+
+def nonlinear_residual_probe(
+    representations: np.ndarray,
+    labels: np.ndarray,
+    *,
+    backend: str = "rbf_svc",
+    n_splits: int = 5,
+    seed: int = 606060,
+) -> dict[str, Any]:
+    """Evaluate whether nonlinear speaker structure survives after linear erasure (e.g. LEACE)."""
+    x = np.asarray(representations, dtype=np.float64)
+    y_raw = np.asarray(labels).reshape(-1)
+    if x.ndim != 2 or x.shape[0] != y_raw.shape[0]:
+        raise ValueError(f"representations/labels shape mismatch: {x.shape} vs {y_raw.shape}")
+    if np.any(~np.isfinite(x)):
+        raise ValueError("representations must be finite")
+    classes, y = np.unique(y_raw, return_inverse=True)
+    if classes.size < 2:
+        raise ValueError("nonlinear_residual_probe requires at least 2 classes")
+
+    folds = _stratified_k_folds(y, n_splits=n_splits, seed=seed)
+    correct = 0
+    total = 0
+    for fold_idx, (train_idx, test_idx) in enumerate(folds):
+        if np.unique(y[train_idx]).size < 2:
+            continue
+        scaler = StandardScaler()
+        x_tr = scaler.fit_transform(x[train_idx])
+        x_te = scaler.transform(x[test_idx])
+        if backend == "rbf_svc":
+            clf = SVC(kernel="rbf", C=2.0, gamma="scale")
+        elif backend == "mlp":
+            clf = MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=300, random_state=int(seed) + fold_idx)
+        else:
+            raise ValueError(f"unsupported nonlinear probe backend: {backend!r}")
+        clf.fit(x_tr, y[train_idx])
+        preds = clf.predict(x_te)
+        correct += int(np.sum(preds == y[test_idx]))
+        total += int(test_idx.size)
+    acc = float(correct / total) if total > 0 else float("nan")
+    chance = float(1.0 / classes.size)
+    return {
+        "schema": "spkreasoner.csl2.pillar3.nonlinear_residual_probe.v1",
+        "backend": backend,
+        "num_samples": int(x.shape[0]),
+        "num_classes": int(classes.size),
+        "accuracy": acc,
+        "chance_accuracy": chance,
+        "above_chance": float(acc - chance) if math.isfinite(acc) else float("nan"),
+    }
+
+
+@dataclass(frozen=True)
+class MinimalPairPatchSpec:
+    """Validated same-text, different-speaker minimal pair for confound-free audio-token patching."""
+
+    donor_utt: str
+    recipient_utt: str
+    donor_speaker: str
+    recipient_speaker: str
+    normalized_text: str
+
+
+def build_minimal_pair_patch_spec(
+    donor_utt: str,
+    recipient_utt: str,
+    *,
+    donor_text: str,
+    recipient_text: str,
+    donor_speaker: str,
+    recipient_speaker: str,
+    require_same_text: bool = True,
+) -> MinimalPairPatchSpec:
+    """Enforce same-text, different-speaker minimal pair (e.g. VCTK parallel sentences) to avoid content confounds."""
+    norm_d = " ".join(str(donor_text).strip().lower().split())
+    norm_r = " ".join(str(recipient_text).strip().lower().split())
+    if str(donor_speaker).strip() == str(recipient_speaker).strip():
+        raise ValueError("minimal-pair patching requires distinct donor and recipient speakers")
+    if require_same_text and (not norm_d or norm_d != norm_r):
+        raise ValueError(
+            f"minimal-pair patching requires identical transcript text to avoid content confounds: {norm_d!r} != {norm_r!r}"
+        )
+    return MinimalPairPatchSpec(
+        donor_utt=str(donor_utt),
+        recipient_utt=str(recipient_utt),
+        donor_speaker=str(donor_speaker),
+        recipient_speaker=str(recipient_speaker),
+        normalized_text=norm_d,
+    )
+
+
 class DecoderHookController:
     """Reusable PyTorch forward-hook controller for decoder capture, LEACE erasure, and token patching."""
 
@@ -274,6 +404,9 @@ class DecoderHookController:
         self.layer_modules = dict(layer_modules)
         self._handles: list[Any] = []
         self.captured: dict[int, torch.Tensor] = {}
+        self.patch_applied_count: int = 0
+        self.patch_skipped_count: int = 0
+        self._patched_layers_once: set[int] = set()
 
     @staticmethod
     def _unpack_output(output: Any) -> tuple[torch.Tensor, bool, tuple[Any, ...]]:
@@ -330,7 +463,9 @@ class DecoderHookController:
         donor_states_by_layer: Mapping[int, torch.Tensor],
         *,
         token_slice: slice,
+        first_pass_only: bool = True,
     ) -> "DecoderHookController":
+        self._patched_layers_once.clear()
         for layer_idx, donor in donor_states_by_layer.items():
             module = self.layer_modules[int(layer_idx)]
 
@@ -338,24 +473,33 @@ class DecoderHookController:
                 _mod: torch.nn.Module,
                 _inp: Any,
                 out: Any,
+                idx: int = int(layer_idx),
                 donor_t: torch.Tensor = donor,
                 slc: slice = token_slice,
+                once: bool = bool(first_pass_only),
             ) -> Any:
+                if once and idx in self._patched_layers_once:
+                    self.patch_skipped_count += 1
+                    return out
                 hidden, is_tup, tail = self._unpack_output(out)
                 seq_len = int(hidden.shape[1])
                 start, stop, step = slc.indices(seq_len)
                 target_len = len(range(start, stop, step))
                 if target_len == 0:
-                    # Incremental KV-cache decode step outside the patched prompt span -> no-op
+                    self.patch_skipped_count += 1
                     return out
-                patched = hidden.clone()
                 src = donor_t.to(device=hidden.device, dtype=hidden.dtype)
+                patched = hidden.clone()
                 if src.shape[1] == seq_len:
                     patched[:, slc, :] = src[:, slc, :]
                 elif src.shape[1] == target_len:
                     patched[:, slc, :] = src
                 else:
+                    self.patch_skipped_count += 1
                     return out
+                self.patch_applied_count += 1
+                if once:
+                    self._patched_layers_once.add(idx)
                 return self._repack_output(patched, is_tup, tail)
 
             self._handles.append(module.register_forward_hook(_hook))

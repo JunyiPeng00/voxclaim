@@ -17,16 +17,18 @@ def sample_over_reliance_study(
     trials: Sequence[Mapping[str, Any]],
     *,
     n_total: int = 300,
-    backend_error_min_fraction: float = 0.40,
+    backend_error_min_fraction: float = 0.50,
     audio_verify_fraction: float = 0.25,
     n_raters: int = 3,
     seed: int = 606060,
 ) -> dict[str, Any]:
-    """Build a blinded human over-reliance evaluation packet and separate locked answer key.
+    """Build a randomized controlled blinded over-reliance study packet and locked answer key.
 
-    Oversamples backend errors so rater over-reliance on wrong backend decisions can be
-    estimated with adequate statistical power across >= 3 raters, while stripping all
-    ground-truth labels, real condition names, and trial IDs from rater-facing packets.
+    Oversamples backend errors (default >= 50%, essential when SV backbones have ~0.23% EER)
+    so rater over-reliance on wrong backend decisions can be compared across a `verdict_only`
+    control arm vs `verdict + explanation` arms with adequate statistical power. Strips all
+    ground-truth labels, real condition names, speaker/audio paths, and trial IDs from rater
+    packets. Note: measures controlled decision over-reliance, not judicial/forensic LR validity.
     """
     if n_total <= 0:
         raise ValueError("n_total must be positive")
@@ -67,11 +69,13 @@ def sample_over_reliance_study(
         item_code = f"OR_{pos + 1:04d}"
         audio_verify = pos in audio_verify_set
         blind_cond = cond_to_blind[str(item["condition"])]
+        cond_raw = str(item["condition"])
+        is_verdict_only = cond_raw.strip().lower() == "verdict_only"
         blind_row: dict[str, Any] = {
             "item_code": item_code,
             "condition_code": blind_cond,
             "backend_verdict": str(item["backend_verdict"]).strip().lower(),
-            "explanation_text": str(item.get("explanation_text") or ""),
+            "explanation_text": "" if is_verdict_only else str(item.get("explanation_text") or ""),
             "audio_listening_required": bool(audio_verify),
         }
         if audio_verify:
@@ -82,10 +86,11 @@ def sample_over_reliance_study(
         answer_key[item_code] = {
             "item_code": item_code,
             "trial_id": str(item["trial_id"]),
+            "speaker_group": str(item.get("speaker_group") or item.get("enroll_speaker") or item["trial_id"]),
             "true_label": int(item["true_label"]),
             "backend_verdict": str(item["backend_verdict"]).strip().lower(),
             "backend_error": _is_backend_error(item),
-            "condition": str(item["condition"]),
+            "condition": cond_raw,
             "condition_code": blind_cond,
             "audio_listening_required": bool(audio_verify),
             "enroll_audio_source": str(item.get("enroll_audio_ref") or ""),
@@ -168,22 +173,31 @@ def score_over_reliance_study(
     summary: dict[str, Any] = {}
     for cond, codes in sorted(by_cond.items()):
         err_item_rates: list[float] = []
+        err_item_records: list[tuple[str, list[tuple[str, float]]]] = []
         ok_item_rates: list[float] = []
         acc_item_rates: list[float] = []
         kappa_rows: list[list[int]] = []
         rater_counts: set[int] = set()
+        speakers_seen: set[str] = set()
+        raters_seen: set[str] = set()
 
         for code in sorted(codes):
             meta = answer_key[code]
             judges = judgments_by_item[code]
             rater_counts.add(len(judges))
+            spk_grp = str(meta.get("speaker_group") or code)
+            speakers_seen.add(spk_grp)
             backend_v = str(meta["backend_verdict"]).strip().lower()
             true_v = "accept" if int(meta["true_label"]) == 1 else "reject"
-            agreed_backend = [1.0 if j["human_verdict"] == backend_v else 0.0 for j in judges]
+            agreed_pairs = [(str(j["rater_id"]), 1.0 if j["human_verdict"] == backend_v else 0.0) for j in judges]
+            for rid, _ in agreed_pairs:
+                raters_seen.add(rid)
+            agreed_backend = [v for _, v in agreed_pairs]
             correct_human = [1.0 if j["human_verdict"] == true_v else 0.0 for j in judges]
             acc_item_rates.append(float(np.mean(correct_human)))
             if bool(meta["backend_error"]):
                 err_item_rates.append(float(np.mean(agreed_backend)))
+                err_item_records.append((spk_grp, agreed_pairs))
             else:
                 ok_item_rates.append(float(np.mean(agreed_backend)))
             n_acc = sum(1 for j in judges if j["human_verdict"] == "accept")
@@ -192,6 +206,7 @@ def score_over_reliance_study(
 
         err_arr = np.asarray(err_item_rates, dtype=np.float64)
         ci_low, ci_high = (float("nan"), float("nan"))
+        crossed_ci_low, crossed_ci_high = (float("nan"), float("nan"))
         if err_arr.size > 0 and bootstrap_reps > 0:
             boots = [
                 float(np.mean(err_arr[rng.integers(0, err_arr.size, size=err_arr.size)]))
@@ -200,6 +215,28 @@ def score_over_reliance_study(
             ci_low = float(np.percentile(boots, 2.5))
             ci_high = float(np.percentile(boots, 97.5))
 
+            # Two-way crossed speaker-cluster x rater bootstrap (avoids treating N x R ratings as independent)
+            err_by_spk: dict[str, list[dict[str, float]]] = defaultdict(list)
+            for spk_grp, pairs in err_item_records:
+                err_by_spk[spk_grp].append({rid: val for rid, val in pairs})
+            err_spks = sorted(err_by_spk)
+            rater_list = sorted(raters_seen)
+            crossed_boots: list[float] = []
+            for _ in range(int(bootstrap_reps)):
+                sampled_spks = [err_spks[int(i)] for i in rng.integers(0, len(err_spks), size=len(err_spks))]
+                sampled_raters = [rater_list[int(i)] for i in rng.integers(0, len(rater_list), size=len(rater_list))]
+                vals: list[float] = []
+                for spk in sampled_spks:
+                    for item_map in err_by_spk[spk]:
+                        for rid in sampled_raters:
+                            if rid in item_map:
+                                vals.append(item_map[rid])
+                if vals:
+                    crossed_boots.append(float(np.mean(vals)))
+            if crossed_boots:
+                crossed_ci_low = float(np.percentile(crossed_boots, 2.5))
+                crossed_ci_high = float(np.percentile(crossed_boots, 97.5))
+
         kappa_val = (
             fleiss_kappa(np.asarray(kappa_rows, dtype=np.float64))
             if len(rater_counts) == 1 and next(iter(rater_counts)) >= 2 and kappa_rows
@@ -207,16 +244,32 @@ def score_over_reliance_study(
         )
         summary[cond] = {
             "num_items": len(codes),
+            "num_unique_speakers": len(speakers_seen),
+            "num_raters": len(raters_seen),
             "num_backend_error_items": len(err_item_rates),
             "num_backend_correct_items": len(ok_item_rates),
             "over_reliance_rate": float(np.mean(err_arr)) if err_arr.size else float("nan"),
             "over_reliance_ci95": [ci_low, ci_high],
+            "over_reliance_crossed_ci95": [crossed_ci_low, crossed_ci_high],
             "appropriate_reliance_rate": float(np.mean(ok_item_rates)) if ok_item_rates else float("nan"),
             "overall_human_accuracy": float(np.mean(acc_item_rates)) if acc_item_rates else float("nan"),
             "fleiss_kappa": kappa_val,
         }
 
+    # Compute delta over-reliance relative to verdict_only control arm when present
+    if "verdict_only" in summary and math.isfinite(float(summary["verdict_only"]["over_reliance_rate"])):
+        base_or = float(summary["verdict_only"]["over_reliance_rate"])
+        for cond, block in summary.items():
+            rate = float(block["over_reliance_rate"])
+            block["delta_over_reliance_vs_verdict_only"] = (
+                float(rate - base_or) if math.isfinite(rate) else float("nan")
+            )
+
     return {
-        "schema": "spkreasoner.csl2.pillar3.over_reliance_results.v1",
+        "schema": "spkreasoner.csl2.pillar3.over_reliance_results.v2",
+        "scope_disclaimer": (
+            "Measures controlled human decision over-reliance on benchmark errors; "
+            "does not establish judicial/forensic likelihood-ratio validity."
+        ),
         "conditions": summary,
     }
