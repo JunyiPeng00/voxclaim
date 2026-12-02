@@ -1,0 +1,12 @@
+# WeSpeaker-style recipe template for non-celebrity speaker corpora (e.g., CNCeleb, VCTK, forensic corpora).
+corpus:
+  name: non_celebrity_template
+  is_celebrity: false
+  target_sample_rate: 16000
+  manifest_format: kaldi_wav_scp  # supports jsonl, tsv, csv, or Kaldi wav.scp + utt2spk
+  scoring:
+    metrics:
+      - eer
+      - min_dcf_0p01
+      - cllr_min_pav
+      - cllr_actual

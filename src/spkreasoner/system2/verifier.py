@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
 
 import numpy as np
@@ -16,6 +17,8 @@ def verify_trace(
     atol: float = 1e-5,
     verify_tier_llrs: bool = False,
 ) -> dict[str, Any]:
+    if not (math.isfinite(float(atol)) and float(atol) >= 0.0):
+        raise ValueError(f"atol must be finite and nonnegative, got {atol}")
     try:
         validate_trace_schema(trace)
         tiers = tuple(str(item) for item in trace["plan"]["revealed_tiers"])
@@ -37,7 +40,11 @@ def verify_trace(
                     calibration.tier_heads[tier].transform(np.asarray([float(item["score"])], dtype=np.float64))[0]
                 )
                 obs_tier_llr = float(item["log_lr"])
-                if abs(obs_tier_llr - exp_tier_llr) > atol:
+                if not math.isfinite(exp_tier_llr) or not math.isfinite(obs_tier_llr):
+                    raise TraceValidationError(
+                        f"non_finite_tier_llr({tier}): expected={exp_tier_llr} observed={obs_tier_llr}"
+                    )
+                if abs(obs_tier_llr - exp_tier_llr) > float(atol):
                     raise TraceValidationError(
                         f"tier_llr_mismatch({tier}): expected={exp_tier_llr:.6f} observed={obs_tier_llr:.6f}"
                     )
@@ -47,7 +54,9 @@ def verify_trace(
             for item in trace["evidence"]
         }
         expected = float(calibration.fuse(llrs, tiers)[0])
-        ok = abs(observed - expected) <= atol
+        if not math.isfinite(expected) or not math.isfinite(observed):
+            raise TraceValidationError(f"non_finite_fused_llr: expected={expected} observed={observed}")
+        ok = abs(observed - expected) <= float(atol)
         return {
             "accepted": bool(ok),
             "expected_log_lr": expected,

@@ -44,14 +44,23 @@ bash setup_deps.sh                          # installs into ./.deps/reasoner (gi
 layers `./.deps/reasoner` + `./src` onto `PYTHONPATH`, points caches into the repo, and
 sources `secrets.env` (gitignored; see `secrets.env.example`).
 
-## Layout
+## Layout (WeSpeaker-Aligned Architecture)
 ```
-env.sh              # load modules + SIF + PYTHONPATH + runtime env
-setup_deps.sh       # pip --target install extras into .deps/reasoner (run inside container)
-requirements-extra.txt  # extras only (keep minimal)
-scripts/check_missing.py # report which candidate pkgs are missing from the container
-configs/paths.yaml  # external read-only voxprofile inputs
-src/spkreasoner/    # package source
-memory/             # project memory (single source of truth)
-outputs/            # local artifacts (gitignored)
+configs/paths.yaml              # Sole external path authority (read-only voxprofile inputs)
+src/spkreasoner/                # Core Python library (never imports examples/ or tools/)
+  bin/                          # Unified CLI entrypoints (compute_metrics, run_errata, eval_pillar1, ...)
+  dataset/                      # Corpus manifests, Kaldi trials, anti-aliased AudioManifestResolver
+  models/                       # Adapters, MHFA/pooling heads, checkpoints, causal LEACE/hook controllers
+  utils/                        # Atomic I/O, paths, calibration, AS-Norm scoring, exact EER/minDCF/PAV Cllr
+  core/                         # Pure math/metrics/residual/traits/errata primitives
+  system2/                      # Verifier, planner, Pillar 1 & 2 engines, Over-Reliance RCT
+  encoder_probe/                # Per-layer encoder probing, training, and causal LEACE/MDL probes
+examples/                       # Multi-stage Kaldi/WeSpeaker-style recipes (--stage / --stop-stage)
+  voxceleb/v1/                  # Legacy VoxCeleb v1 scaffold & E4 local drivers
+  voxceleb/v2/                  # CSL 2.0 6-stage VoxCeleb1-O recipe (conf/, local/, run.sh)
+  non_celebrity/v1/             # Zero-code-change template for non-celebrity corpora (Kaldi/TSV/JSONL)
+tools/                          # Repo-level utilities (check_missing.py)
+tests/                          # Unit, regression, and reorganization contract tests
+env.sh                          # Load LUMI modules + SIF + PYTHONPATH + runtime caches
+setup_deps.sh                   # Install minimal extras into ./.deps/reasoner
 ```

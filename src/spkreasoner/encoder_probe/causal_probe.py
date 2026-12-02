@@ -164,13 +164,15 @@ def online_codelength_mdl(
             clf.fit(x_tr_s, y_tr)
             probs = clf.predict_proba(x_te_s)
             class_to_col = {int(c): idx for idx, c in enumerate(clf.classes_)}
-            # Smooth unseen classes slightly so log2 never explodes if an unseen class appears in test block
+            # Normalized full-alphabet smoothing so sum_c p_full(c) == 1.0 even with unseen classes
             eps = 1e-6
             bits = 0.0
             for row_i, lbl in enumerate(y_te):
-                col = class_to_col.get(int(lbl))
-                p = float(probs[row_i, col]) if col is not None else eps
-                bits += -math.log2(max(p, 1e-12))
+                p_full = np.full(num_classes, eps / float(num_classes), dtype=np.float64)
+                for cls_id, col in class_to_col.items():
+                    p_full[cls_id] += (1.0 - eps) * float(probs[row_i, col])
+                p_full /= float(np.sum(p_full))
+                bits += -math.log2(max(float(p_full[int(lbl)]), 1e-12))
         total_bits += bits
         block_bits.append(
             {
@@ -200,6 +202,9 @@ class LEACEEraser:
     mean_h: np.ndarray  # [D]
     proj_matrix: np.ndarray  # [D, D], applied as mean_h + (H - mean_h) @ proj_matrix.T
     erased_rank: int
+    pre_erasure_max_cov: float = 0.0
+    post_erasure_max_cov: float = 0.0
+    rel_erasure_residual: float = 0.0
 
     def erase_numpy(self, representations: np.ndarray) -> np.ndarray:
         h = np.asarray(representations, dtype=np.float64)
@@ -207,10 +212,25 @@ class LEACEEraser:
 
     def erase_torch(self, tensor: torch.Tensor) -> torch.Tensor:
         orig_dtype = tensor.dtype
-        mean_t = torch.as_tensor(self.mean_h, device=tensor.device, dtype=torch.float32)
-        proj_t = torch.as_tensor(self.proj_matrix.T, device=tensor.device, dtype=torch.float32)
-        out = mean_t + (tensor.float() - mean_t) @ proj_t
+        mean_t = torch.as_tensor(self.mean_h, device=tensor.device, dtype=torch.float64)
+        proj_t = torch.as_tensor(self.proj_matrix.T, device=tensor.device, dtype=torch.float64)
+        out = mean_t + (tensor.to(dtype=torch.float64) - mean_t) @ proj_t
         return out.to(dtype=orig_dtype)
+
+
+def _max_abs_cross_cov(h: np.ndarray, labels: np.ndarray, num_classes: int | None = None) -> float:
+    h_arr = np.asarray(h, dtype=np.float64)
+    y_raw = np.asarray(labels).reshape(-1)
+    classes, y_idx = np.unique(y_raw, return_inverse=True)
+    k = int(num_classes) if num_classes is not None else int(classes.size)
+    n = int(h_arr.shape[0])
+    if n < 2 or k < 1:
+        return 0.0
+    z = np.zeros((n, max(k, int(classes.size))), dtype=np.float64)
+    z[np.arange(n), y_idx] = 1.0
+    hc = h_arr - h_arr.mean(axis=0)
+    zc = z - z.mean(axis=0)
+    return float(np.max(np.abs((hc.T @ zc) / float(n))))
 
 
 def fit_leace_eraser(
@@ -219,8 +239,14 @@ def fit_leace_eraser(
     *,
     eig_rel_tol: float = 1e-12,
     svd_rel_tol: float = 1e-10,
+    verify_erasure: bool = True,
 ) -> LEACEEraser:
-    """Fit exact closed-form LEACE linear eraser guaranteeing Cov(P(H), Z) = 0."""
+    """Fit exact closed-form LEACE linear eraser guaranteeing Cov(P(H), Z) = 0.
+
+    Uses exact affine-equivariant diagonal preconditioning (unit-variance coordinates) prior
+    to eigendecomposition so extreme LLM massive-activation scale ratios (e.g. 10^7+) never
+    truncate concept-bearing directions.
+    """
     h = np.asarray(representations, dtype=np.float64)
     y_raw = np.asarray(labels).reshape(-1)
     if h.ndim != 2 or h.shape[0] != y_raw.shape[0]:
@@ -240,13 +266,47 @@ def fit_leace_eraser(
     hc = h - mean_h
     zc = z - mean_z
 
-    sigma_hh = (hc.T @ hc) / float(n)
-    sigma_hz = (hc.T @ zc) / float(n)
+    sigma_hz_raw = (hc.T @ zc) / float(n)
+    pre_cov = float(np.max(np.abs(sigma_hz_raw))) if sigma_hz_raw.size else 0.0
+    if pre_cov <= 0.0:
+        return LEACEEraser(
+            mean_h=mean_h,
+            proj_matrix=np.eye(d, dtype=np.float64),
+            erased_rank=0,
+            pre_erasure_max_cov=0.0,
+            post_erasure_max_cov=0.0,
+            rel_erasure_residual=0.0,
+        )
 
-    eigvals, eigvecs = np.linalg.eigh(sigma_hh)
+    # Diagonal scale preconditioning: LEACE is affine-equivariant under invertible diagonal scaling D,
+    # collapsing condition numbers caused by massive activations while preserving exact optimality.
+    scales = np.sqrt(np.mean(hc * hc, axis=0))
+    active = scales > 0.0
+    if not np.any(active):
+        return LEACEEraser(
+            mean_h=mean_h,
+            proj_matrix=np.eye(d, dtype=np.float64),
+            erased_rank=0,
+            pre_erasure_max_cov=pre_cov,
+            post_erasure_max_cov=pre_cov,
+            rel_erasure_residual=1.0,
+        )
+    s_act = scales[active]
+    hc_scaled = hc[:, active] / s_act[None, :]
+    sigma_hh_s = (hc_scaled.T @ hc_scaled) / float(n)
+    sigma_hz_s = (hc_scaled.T @ zc) / float(n)
+
+    eigvals, eigvecs = np.linalg.eigh(sigma_hh_s)
     max_eig = float(np.max(eigvals)) if eigvals.size else 0.0
     if max_eig <= 0.0:
-        return LEACEEraser(mean_h=mean_h, proj_matrix=np.eye(d, dtype=np.float64), erased_rank=0)
+        return LEACEEraser(
+            mean_h=mean_h,
+            proj_matrix=np.eye(d, dtype=np.float64),
+            erased_rank=0,
+            pre_erasure_max_cov=pre_cov,
+            post_erasure_max_cov=pre_cov,
+            rel_erasure_residual=1.0,
+        )
 
     keep = eigvals > max_eig * float(eig_rel_tol)
     q = eigvecs[:, keep]
@@ -254,19 +314,52 @@ def fit_leace_eraser(
     sqrt_hh = (q * np.sqrt(lam)) @ q.T
     pinv_sqrt_hh = (q / np.sqrt(lam)) @ q.T
 
-    m = pinv_sqrt_hh @ sigma_hz
+    m = pinv_sqrt_hh @ sigma_hz_s
     u, s, _vt = np.linalg.svd(m, full_matrices=False)
     if s.size == 0 or float(s[0]) <= 0.0:
-        return LEACEEraser(mean_h=mean_h, proj_matrix=np.eye(d, dtype=np.float64), erased_rank=0)
+        return LEACEEraser(
+            mean_h=mean_h,
+            proj_matrix=np.eye(d, dtype=np.float64),
+            erased_rank=0,
+            pre_erasure_max_cov=pre_cov,
+            post_erasure_max_cov=pre_cov,
+            rel_erasure_residual=1.0,
+        )
     rank = int(np.sum(s > float(s[0]) * float(svd_rel_tol)))
     if rank == 0:
-        return LEACEEraser(mean_h=mean_h, proj_matrix=np.eye(d, dtype=np.float64), erased_rank=0)
+        return LEACEEraser(
+            mean_h=mean_h,
+            proj_matrix=np.eye(d, dtype=np.float64),
+            erased_rank=0,
+            pre_erasure_max_cov=pre_cov,
+            post_erasure_max_cov=pre_cov,
+            rel_erasure_residual=1.0,
+        )
 
     u_r = u[:, :rank]
-    # Oblique LEACE projection: P = I - Sigma_HH^{1/2} U_r U_r^T Sigma_HH^{+1/2}
-    # Guarantees P @ Sigma_HZ = 0 while minimizing E[||P(H) - H||^2].
-    proj = np.eye(d, dtype=np.float64) - (sqrt_hh @ u_r) @ (u_r.T @ pinv_sqrt_hh)
-    return LEACEEraser(mean_h=mean_h, proj_matrix=proj, erased_rank=rank)
+    proj_scaled = np.eye(int(np.sum(active)), dtype=np.float64) - (sqrt_hh @ u_r) @ (u_r.T @ pinv_sqrt_hh)
+    # Transform oblique projection back from unit-variance coordinates: P = D @ P_scaled @ D^{-1}
+    proj = np.eye(d, dtype=np.float64)
+    act_idx = np.flatnonzero(active)
+    proj_act = (s_act[:, None] * proj_scaled) / s_act[None, :]
+    proj[np.ix_(act_idx, act_idx)] = proj_act
+
+    h_erased = mean_h + hc @ proj.T
+    post_cov = float(np.max(np.abs(((h_erased - h_erased.mean(axis=0)).T @ zc) / float(n))))
+    rel_res = float(post_cov / max(pre_cov, 1e-12))
+    if verify_erasure and pre_cov > 1e-12 and rel_res > 1e-4:
+        raise RuntimeError(
+            f"LEACE erasure verification failed: rel_erasure_residual={rel_res:.3e} "
+            f"(pre_cov={pre_cov:.3e}, post_cov={post_cov:.3e})"
+        )
+    return LEACEEraser(
+        mean_h=mean_h,
+        proj_matrix=proj,
+        erased_rank=rank,
+        pre_erasure_max_cov=pre_cov,
+        post_erasure_max_cov=post_cov,
+        rel_erasure_residual=rel_res,
+    )
 
 
 def fit_random_subspace_eraser(
@@ -358,6 +451,102 @@ def nonlinear_residual_probe(
     }
 
 
+def evaluate_leace_out_of_sample(
+    representations: np.ndarray,
+    labels: np.ndarray,
+    *,
+    test_fraction: float = 0.30,
+    nonlinear_backend: str = "rbf_svc",
+    c_reg: float = 1.0,
+    seed: int = 606060,
+) -> dict[str, Any]:
+    """Leak-free out-of-sample evaluation of LEACE vs equal-rank random subspace erasure.
+
+    Splits representations and labels into stratified outer train/holdout partitions BEFORE
+    fitting LEACE or random controls, transforms both partitions with the frozen training erasers,
+    fits linear and nonlinear probes strictly on transformed training data, and evaluates on the
+    untouched holdout partition. Reports train and held-out cross-covariance plus L2 distortion.
+    """
+    x = np.asarray(representations, dtype=np.float64)
+    y_raw = np.asarray(labels).reshape(-1)
+    if x.ndim != 2 or x.shape[0] != y_raw.shape[0]:
+        raise ValueError(f"representations/labels shape mismatch: {x.shape} vs {y_raw.shape}")
+    if np.any(~np.isfinite(x)):
+        raise ValueError("representations must be finite")
+    if not (0.05 <= float(test_fraction) <= 0.8):
+        raise ValueError(f"test_fraction must lie in [0.05, 0.8], got {test_fraction}")
+    classes, y = np.unique(y_raw, return_inverse=True)
+    if classes.size < 2:
+        raise ValueError("evaluate_leace_out_of_sample requires at least 2 classes")
+
+    rng = np.random.default_rng(seed)
+    train_idx_list: list[int] = []
+    test_idx_list: list[int] = []
+    for cls in range(classes.size):
+        idx = np.flatnonzero(y == cls).copy()
+        rng.shuffle(idx)
+        n_te = max(1, int(round(idx.size * float(test_fraction))))
+        if idx.size - n_te < 1:
+            raise ValueError(f"class {cls} has too few samples ({idx.size}) for train/holdout split")
+        test_idx_list.extend(idx[:n_te].tolist())
+        train_idx_list.extend(idx[n_te:].tolist())
+    tr_idx = np.sort(np.asarray(train_idx_list, dtype=int))
+    te_idx = np.sort(np.asarray(test_idx_list, dtype=int))
+
+    x_tr, y_tr = x[tr_idx], y[tr_idx]
+    x_te, y_te = x[te_idx], y[te_idx]
+
+    leace = fit_leace_eraser(x_tr, y_tr)
+    rand_ctrl = fit_random_subspace_eraser(x_tr, leace.erased_rank, seed=seed)
+
+    x_tr_leace = leace.erase_numpy(x_tr)
+    x_te_leace = leace.erase_numpy(x_te)
+    x_tr_rand = rand_ctrl.erase_numpy(x_tr)
+    x_te_rand = rand_ctrl.erase_numpy(x_te)
+
+    def _fit_eval_linear(tr_feat: np.ndarray, te_feat: np.ndarray) -> float:
+        scaler = StandardScaler()
+        clf = LogisticRegression(C=float(c_reg), max_iter=500, solver="lbfgs")
+        clf.fit(scaler.fit_transform(tr_feat), y_tr)
+        return float(np.mean(clf.predict(scaler.transform(te_feat)) == y_te))
+
+    def _fit_eval_nonlinear(tr_feat: np.ndarray, te_feat: np.ndarray) -> float:
+        scaler = StandardScaler()
+        if nonlinear_backend == "rbf_svc":
+            clf: Any = SVC(kernel="rbf", C=2.0, gamma="scale")
+        elif nonlinear_backend == "mlp":
+            clf = MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=500, random_state=int(seed))
+        else:
+            raise ValueError(f"unsupported nonlinear_backend: {nonlinear_backend!r}")
+        clf.fit(scaler.fit_transform(tr_feat), y_tr)
+        return float(np.mean(clf.predict(scaler.transform(te_feat)) == y_te))
+
+    def _rel_l2_distortion(orig: np.ndarray, mod: np.ndarray) -> float:
+        denom = np.maximum(np.linalg.norm(orig, axis=1), 1e-12)
+        return float(np.mean(np.linalg.norm(mod - orig, axis=1) / denom))
+
+    return {
+        "schema": "spkreasoner.csl2.pillar3.leace_out_of_sample.v1",
+        "num_train": int(tr_idx.size),
+        "num_holdout": int(te_idx.size),
+        "num_classes": int(classes.size),
+        "chance_accuracy": float(1.0 / classes.size),
+        "leace_rank": int(leace.erased_rank),
+        "random_control_rank": int(rand_ctrl.erased_rank),
+        "train_cov_pre": float(leace.pre_erasure_max_cov),
+        "train_cov_post_leace": float(leace.post_erasure_max_cov),
+        "holdout_cov_pre": _max_abs_cross_cov(x_te, y_te, classes.size),
+        "holdout_cov_post_leace": _max_abs_cross_cov(x_te_leace, y_te, classes.size),
+        "holdout_cov_post_random": _max_abs_cross_cov(x_te_rand, y_te, classes.size),
+        "holdout_linear_acc_pre": _fit_eval_linear(x_tr, x_te),
+        "holdout_linear_acc_post_leace": _fit_eval_linear(x_tr_leace, x_te_leace),
+        "holdout_linear_acc_post_random": _fit_eval_linear(x_tr_rand, x_te_rand),
+        "holdout_nonlinear_acc_post_leace": _fit_eval_nonlinear(x_tr_leace, x_te_leace),
+        "holdout_rel_l2_distortion_leace": _rel_l2_distortion(x_te, x_te_leace),
+        "holdout_rel_l2_distortion_random": _rel_l2_distortion(x_te, x_te_rand),
+    }
+
+
 @dataclass(frozen=True)
 class MinimalPairPatchSpec:
     """Validated same-text, different-speaker minimal pair for confound-free audio-token patching."""
@@ -406,7 +595,14 @@ class DecoderHookController:
         self.captured: dict[int, torch.Tensor] = {}
         self.patch_applied_count: int = 0
         self.patch_skipped_count: int = 0
-        self._patched_layers_once: set[int] = set()
+        self._forward_call_counts: dict[int, int] = {}
+
+    def reset_pass_state(self) -> None:
+        """Reset per-generation forward counters and captured prefill states."""
+        self.captured.clear()
+        self.patch_applied_count = 0
+        self.patch_skipped_count = 0
+        self._forward_call_counts.clear()
 
     @staticmethod
     def _unpack_output(output: Any) -> tuple[torch.Tensor, bool, tuple[Any, ...]]:
@@ -418,12 +614,26 @@ class DecoderHookController:
     def _repack_output(tensor: torch.Tensor, was_tuple: bool, tail: tuple[Any, ...]) -> Any:
         return (tensor, *tail) if was_tuple else tensor
 
-    def attach_capture(self, layers: Sequence[int], *, detach_cpu: bool = True) -> "DecoderHookController":
+    def attach_capture(
+        self,
+        layers: Sequence[int],
+        *,
+        detach_cpu: bool = True,
+        capture_prefill_only: bool = True,
+    ) -> "DecoderHookController":
         self.captured.clear()
         for layer_idx in layers:
             module = self.layer_modules[int(layer_idx)]
 
-            def _hook(_mod: torch.nn.Module, _inp: Any, out: Any, idx: int = int(layer_idx)) -> Any:
+            def _hook(
+                _mod: torch.nn.Module,
+                _inp: Any,
+                out: Any,
+                idx: int = int(layer_idx),
+                prefill_only: bool = bool(capture_prefill_only),
+            ) -> Any:
+                if prefill_only and idx in self.captured:
+                    return out
                 hidden, _is_tup, _tail = self._unpack_output(out)
                 self.captured[idx] = hidden.detach().cpu() if detach_cpu else hidden.detach()
                 return out
@@ -436,7 +646,9 @@ class DecoderHookController:
         erasers_by_layer: Mapping[int, LEACEEraser],
         *,
         token_slice: slice | None = None,
+        first_pass_only: bool = False,
     ) -> "DecoderHookController":
+        leace_calls: dict[int, int] = {}
         for layer_idx, eraser in erasers_by_layer.items():
             module = self.layer_modules[int(layer_idx)]
 
@@ -444,9 +656,15 @@ class DecoderHookController:
                 _mod: torch.nn.Module,
                 _inp: Any,
                 out: Any,
+                idx: int = int(layer_idx),
                 er: LEACEEraser = eraser,
                 slc: slice | None = token_slice,
+                once: bool = bool(first_pass_only),
             ) -> Any:
+                call_num = leace_calls.get(idx, 0)
+                leace_calls[idx] = call_num + 1
+                if once and call_num > 0:
+                    return out
                 hidden, is_tup, tail = self._unpack_output(out)
                 patched = hidden.clone()
                 if slc is None:
@@ -464,8 +682,11 @@ class DecoderHookController:
         *,
         token_slice: slice,
         first_pass_only: bool = True,
+        strict: bool = True,
     ) -> "DecoderHookController":
-        self._patched_layers_once.clear()
+        self.patch_applied_count = 0
+        self.patch_skipped_count = 0
+        self._forward_call_counts.clear()
         for layer_idx, donor in donor_states_by_layer.items():
             module = self.layer_modules[int(layer_idx)]
 
@@ -477,15 +698,35 @@ class DecoderHookController:
                 donor_t: torch.Tensor = donor,
                 slc: slice = token_slice,
                 once: bool = bool(first_pass_only),
+                is_strict: bool = bool(strict),
             ) -> Any:
-                if once and idx in self._patched_layers_once:
+                call_num = self._forward_call_counts.get(idx, 0)
+                self._forward_call_counts[idx] = call_num + 1
+                # first_pass_only strictly limits patching to the initial prefill pass (call_num == 0)
+                if once and call_num > 0:
                     self.patch_skipped_count += 1
                     return out
                 hidden, is_tup, tail = self._unpack_output(out)
+                if hidden.ndim != 3 or donor_t.ndim != 3:
+                    if is_strict:
+                        raise ValueError(
+                            f"layer {idx} audio patch expects 3D [B, T, D] tensors, got hidden={tuple(hidden.shape)} donor={tuple(donor_t.shape)}"
+                        )
+                    self.patch_skipped_count += 1
+                    return out
+                if int(donor_t.shape[0]) != int(hidden.shape[0]) or int(donor_t.shape[2]) != int(hidden.shape[2]):
+                    if is_strict:
+                        raise ValueError(
+                            f"layer {idx} audio patch batch/dim mismatch: hidden={tuple(hidden.shape)} donor={tuple(donor_t.shape)}"
+                        )
+                    self.patch_skipped_count += 1
+                    return out
                 seq_len = int(hidden.shape[1])
                 start, stop, step = slc.indices(seq_len)
                 target_len = len(range(start, stop, step))
                 if target_len == 0:
+                    if is_strict:
+                        raise ValueError(f"layer {idx} audio patch slice {slc} resolved to empty range for seq_len={seq_len}")
                     self.patch_skipped_count += 1
                     return out
                 src = donor_t.to(device=hidden.device, dtype=hidden.dtype)
@@ -495,11 +736,13 @@ class DecoderHookController:
                 elif src.shape[1] == target_len:
                     patched[:, slc, :] = src
                 else:
+                    if is_strict:
+                        raise ValueError(
+                            f"layer {idx} audio patch length mismatch: donor T={int(src.shape[1])} incompatible with seq_len={seq_len} or slice len={target_len}"
+                        )
                     self.patch_skipped_count += 1
                     return out
                 self.patch_applied_count += 1
-                if once:
-                    self._patched_layers_once.add(idx)
                 return self._repack_output(patched, is_tup, tail)
 
             self._handles.append(module.register_forward_hook(_hook))

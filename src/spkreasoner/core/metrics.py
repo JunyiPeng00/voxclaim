@@ -14,19 +14,21 @@ def _validate_scores_labels(
     allow_inf: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     s = np.asarray(scores, dtype=np.float64).reshape(-1)
-    y = np.asarray(labels, dtype=int).reshape(-1)
-    if s.shape[0] != y.shape[0]:
-        raise ValueError(f"scores and labels length mismatch: {s.shape[0]} vs {y.shape[0]}")
+    y_raw = np.asarray(labels, dtype=np.float64).reshape(-1)
+    if s.shape[0] != y_raw.shape[0]:
+        raise ValueError(f"scores and labels length mismatch: {s.shape[0]} vs {y_raw.shape[0]}")
     if np.any(np.isnan(s)):
         raise ValueError("scores contain NaN values")
     if not allow_inf and np.any(~np.isfinite(s)):
         raise ValueError("scores contain non-finite (+/-inf) values")
-    if not np.all((y == 0) | (y == 1)):
-        raise ValueError("labels must be binary (0 or 1)")
+    if np.any(~np.isfinite(y_raw)) or not np.all((y_raw == 0.0) | (y_raw == 1.0)):
+        raise ValueError("labels must be exact binary values (0 or 1)")
+    y = y_raw.astype(np.int64)
     return s, y
 
 
-def eer(scores: np.ndarray, labels: np.ndarray) -> float:
+def eer_nearest_point(scores: np.ndarray, labels: np.ndarray) -> float:
+    """Legacy nearest-ROC-vertex EER approximation (retained only for historical parity checks)."""
     s, y = _validate_scores_labels(scores, labels)
     if s.size == 0 or np.unique(y).size < 2:
         return float("nan")
@@ -34,6 +36,31 @@ def eer(scores: np.ndarray, labels: np.ndarray) -> float:
     fnr = 1.0 - tpr
     idx = int(np.nanargmin(np.abs(fpr - fnr)))
     return float((fpr[idx] + fnr[idx]) / 2.0)
+
+
+def eer(scores: np.ndarray, labels: np.ndarray) -> float:
+    """Exact linearly interpolated ROC Equal Error Rate (FPR == FNR crossing)."""
+    s, y = _validate_scores_labels(scores, labels)
+    if s.size == 0 or np.unique(y).size < 2:
+        return float("nan")
+    fpr, tpr, _thresholds = roc_curve(y, s, drop_intermediate=False)
+    # g = fpr + tpr - 1 = fpr - fnr runs monotonically from -1 to +1 along the ROC curve.
+    g = fpr + tpr - 1.0
+    zero_idx = np.flatnonzero(g == 0.0)
+    if zero_idx.size > 0:
+        return float(fpr[int(zero_idx[0])])
+    # Locate the unique adjacent pair bracketing the sign change g[i] < 0 < g[i + 1].
+    neg_idx = np.flatnonzero(g < 0.0)
+    if neg_idx.size == 0:
+        return float(fpr[0])
+    i = int(neg_idx[-1])
+    if i + 1 >= g.size:
+        return float(fpr[-1])
+    denom = float(g[i + 1] - g[i])
+    if denom <= 0.0:
+        return float(0.5 * (fpr[i] + (1.0 - tpr[i])))
+    t = float(-g[i]) / denom
+    return float(fpr[i] + t * (fpr[i + 1] - fpr[i]))
 
 
 def min_dcf(scores: np.ndarray, labels: np.ndarray, p_target: float = 0.01) -> float:
@@ -152,7 +179,7 @@ def min_cllr_from_scores(scores: np.ndarray, labels: np.ndarray) -> float:
         return float("nan")
     if np.unique(s).size < 2:
         return cllr_from_loglr(np.zeros(len(y), dtype=np.float64), y)
-    model = LogisticRegression(C=1e6, solver="lbfgs", max_iter=1000)
+    model = LogisticRegression(C=1e6, solver="lbfgs", max_iter=1000, class_weight="balanced")
     model.fit(s.reshape(-1, 1), y)
     return cllr_from_loglr(model.decision_function(s.reshape(-1, 1)).astype(np.float64), y)
 

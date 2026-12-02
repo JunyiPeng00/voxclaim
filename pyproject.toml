@@ -4,14 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spkreasoner"
-version = "0.0.1"
-description = "Evidence-grounded, forensic-style interpretable speaker reasoner (standalone; reads SpeakerCard-1M outputs as external read-only inputs)."
+version = "0.2.0"
+description = "Evidence-grounded, forensic-style interpretable speaker reasoner (WeSpeaker-aligned architecture; consumes external SpeakerCard-1M outputs read-only)."
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=1.26",
     "pyyaml>=6.0",
     "scikit-learn>=1.4",
+    "scipy>=1.11",
 ]
+
+[project.scripts]
+spkreasoner-metrics = "spkreasoner.bin.compute_metrics:main"
+spkreasoner-errata = "spkreasoner.bin.run_errata:main"
+spkreasoner-pillar1 = "spkreasoner.bin.eval_pillar1:main"
+spkreasoner-interventions = "spkreasoner.bin.eval_interventions:main"
+spkreasoner-causal-probe = "spkreasoner.bin.eval_causal_probe:main"
+spkreasoner-over-reliance = "spkreasoner.bin.eval_over_reliance:main"
 
 [project.optional-dependencies]
 torch = ["torch>=2.6"]

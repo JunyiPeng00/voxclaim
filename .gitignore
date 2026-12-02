@@ -2,8 +2,8 @@
 .deps/
 .cache/
 # External code + downloaded model weights — never commit
-third_party/
-models/
+/third_party/
+/models/
 # Secrets
 secrets.env
 # Outputs / checkpoints / large artifacts

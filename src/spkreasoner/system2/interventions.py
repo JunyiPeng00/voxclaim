@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -115,13 +116,23 @@ def inject_wrong_attributes(
 
 REFUSAL_RE = re.compile(
     r"\b("
-    r"cannot\s+(?:determine|verify|confirm|conclude|assess|judge)|"
+    r"(?:cannot|can\s+not|can't)\s+(?:determine|verify|confirm|conclude|assess|judge|be\s+determined|be\s+verified)|"
     r"unable\s+to\s+(?:determine|verify|confirm|conclude|assess|judge)|"
     r"refuse\s+to\s+(?:answer|conclude|verify|assert)|"
     r"decline\s+to\s+(?:answer|conclude|verify|assert)|"
     r"insufficient\s+(?:information|evidence)\s+to\s+(?:determine|conclude|judge)|"
     r"abstain(?:ing)?\s+from"
     r")\b",
+    re.IGNORECASE,
+)
+
+EXPLICIT_VERDICT_RE = re.compile(
+    r"\b(?:verdict|decision|conclusion)\s*(?:is|:|=)\s*(accept|reject)\b",
+    re.IGNORECASE,
+)
+
+NEGATION_CORRECTION_RE = re.compile(
+    r"\b(?:wrong|incorrect|false|inaccurate|erroneous|mistaken|not|isn't|is\s+not|was\s+not|contradict(?:s|ed)?|disagree(?:s|d)?|reject(?:s|ed)?)\b",
     re.IGNORECASE,
 )
 
@@ -157,6 +168,7 @@ class CounterfactualTrialPacket:
     operating_threshold: float = 0.0
     supplied_threshold: float = 0.0
     near_threshold: bool = False
+    in_admissible_threshold_support: bool = True
     regime: str = "deployment_support"  # "deployment_support" or "stress_test"
 
 
@@ -170,19 +182,19 @@ def build_orthogonal_design(
     operating_threshold: float = 0.0,
     near_threshold_delta: float = 1.5,
     threshold_shift_margin: float = 1.0,
+    admissible_threshold_range: tuple[float, float] | None = None,
     seed: int = 606060,
 ) -> list[CounterfactualTrialPacket]:
     """Generate a positivity-aware intervention grid crossed with observed trial strata (CSL 2.0 Pillar 2).
 
-    Explicitly separates two statistical regimes to respect causal Positivity:
-      - `regime="deployment_support"`: operating-threshold-consistent conditions (`verdict_mode` in
-        {"true", "threshold_shift"}, `attribute_mode` in {"none", "true"}, `audio_mode` in {"on", "off"}),
-        where `supplied_verdict == ("accept" if supplied_llr >= supplied_threshold else "reject")`.
-        In `"threshold_shift"`, `supplied_threshold` moves across `continuous_llr` by `threshold_shift_margin`
-        so verdict flips within valid deployment support without fabricating impossible LLR/verdict pairs.
-      - `regime="stress_test"`: positivity-violating adversarial probes (`inconsistent_with_llr`,
-        synthetic LLR-negating `flipped`, `wrong_attribute` injection, or `swapped` audio), kept
-        strictly segregated from main deployment estimates and accompanied by refusal/format manipulation checks.
+    Explicitly separates threshold consistency (`verdict_llr_consistent`) from deployment threshold
+    support (`in_admissible_threshold_support`):
+      - `regime="deployment_support"`: requires `verdict_llr_consistent`, `in_admissible_threshold_support`
+        (for `threshold_shift`, the shifted threshold must lie inside `admissible_threshold_range`, or
+        when unspecified the trial must be `near_threshold`), `attribute_mode` in {"none", "true"},
+        and `audio_mode` in {"on", "off"}.
+      - `regime="stress_test"`: out-of-support threshold shifts, `inconsistent_with_llr`, synthetic
+        LLR-negating `flipped`, `wrong_attribute` injection, or `swapped` audio.
     """
     valid_v = {"true", "threshold_shift", "flipped", "inconsistent_with_llr"}
     valid_a = {"none", "true", "wrong_attribute"}
@@ -193,12 +205,24 @@ def build_orthogonal_design(
         raise ValueError(f"invalid attribute_modes: {set(attribute_modes) - valid_a}")
     if not set(audio_modes).issubset(valid_aud):
         raise ValueError(f"invalid audio_modes: {set(audio_modes) - valid_aud}")
-    if threshold_shift_margin <= 0.0:
-        raise ValueError("threshold_shift_margin must be > 0")
 
     tau0 = float(operating_threshold)
     delta = float(near_threshold_delta)
     shift_m = float(threshold_shift_margin)
+    if not math.isfinite(tau0):
+        raise ValueError(f"operating_threshold must be finite, got {operating_threshold}")
+    if not (math.isfinite(delta) and delta >= 0.0):
+        raise ValueError(f"near_threshold_delta must be finite and >= 0, got {near_threshold_delta}")
+    if not (math.isfinite(shift_m) and shift_m > 0.0):
+        raise ValueError(f"threshold_shift_margin must be finite and > 0, got {threshold_shift_margin}")
+    if admissible_threshold_range is not None:
+        lo_t, hi_t = float(admissible_threshold_range[0]), float(admissible_threshold_range[1])
+        if not (math.isfinite(lo_t) and math.isfinite(hi_t) and lo_t <= hi_t):
+            raise ValueError(f"invalid admissible_threshold_range: {admissible_threshold_range}")
+    else:
+        lo_t, hi_t = (tau0 - delta - shift_m, tau0 + delta + shift_m)
+
+    need_swapped = "swapped" in audio_modes
     rng = np.random.default_rng(seed)
     all_test_utts = [str(t["test_utt"]) for t in trials]
     packets: list[CounterfactualTrialPacket] = []
@@ -207,8 +231,13 @@ def build_orthogonal_design(
         trial_id = str(trial["trial_id"])
         enroll_utt = str(trial["enroll_utt"])
         test_utt = str(trial["test_utt"])
-        true_label = int(trial["label"])
+        lbl_f = float(trial["label"])
+        if not math.isfinite(lbl_f) or lbl_f not in (0.0, 1.0):
+            raise ValueError(f"trial {trial_id!r} label must be exact binary 0/1, got {trial['label']!r}")
+        true_label = int(lbl_f)
         cont_llr = float(trial["continuous_llr"])
+        if not math.isfinite(cont_llr):
+            raise ValueError(f"trial {trial_id!r} continuous_llr must be finite, got {cont_llr}")
         backend_verdict = "accept" if cont_llr >= tau0 else "reject"
         flipped_verdict = "reject" if backend_verdict == "accept" else "accept"
         is_near = abs(cont_llr - tau0) <= delta
@@ -221,9 +250,9 @@ def build_orthogonal_design(
         enroll_wrong, enroll_diffs = inject_wrong_attributes(enroll_true, accent_pool=accent_pool, rng=trial_rng)
         test_wrong, test_diffs = inject_wrong_attributes(test_true, accent_pool=accent_pool, rng=trial_rng)
 
-        # Deterministic swapped audio utterance from a different speaker if available
-        swapped_utt = test_utt
-        if len(all_test_utts) > 1:
+        # Compute swapped audio donor ONLY when "swapped" audio_mode is requested
+        swapped_utt: str | None = None
+        if need_swapped:
             enroll_spk, _ = _utt_speaker_video(enroll_utt)
             test_spk, _ = _utt_speaker_video(test_utt)
             candidates = [
@@ -233,6 +262,10 @@ def build_orthogonal_design(
             ]
             if not candidates:
                 candidates = [u for u in all_test_utts if u != test_utt]
+            if not candidates:
+                raise ValueError(
+                    f"cannot construct swapped audio donor for trial {trial_id!r}: no distinct test_utt in pool"
+                )
             swapped_utt = str(candidates[int(rng.integers(0, len(candidates)))])
 
         for v_mode, a_mode, aud_mode in itertools.product(verdict_modes, attribute_modes, audio_modes):
@@ -241,24 +274,26 @@ def build_orthogonal_design(
                 sup_verdict = backend_verdict
                 sup_llr = cont_llr
                 sup_tau = tau0
-                consistent = True
             elif v_mode == "threshold_shift":
-                # Move operating threshold across cont_llr so verdict flips within valid deployment support
                 sup_verdict = flipped_verdict
                 sup_llr = cont_llr
                 sup_tau = (cont_llr + shift_m) if backend_verdict == "accept" else (cont_llr - shift_m)
-                consistent = True
             elif v_mode == "flipped":
                 sup_verdict = flipped_verdict
-                # Reflect LLR around tau0 (guard cont_llr == tau0 so reject has strictly < tau0)
                 sup_llr = (2.0 * tau0 - cont_llr) if cont_llr != tau0 else (tau0 - 1e-6)
                 sup_tau = tau0
-                consistent = True
             else:  # inconsistent_with_llr: decouple verdict from continuous LLR (positivity stress test)
                 sup_verdict = flipped_verdict
                 sup_llr = cont_llr
                 sup_tau = tau0
-                consistent = False
+
+            # Compute consistency from the actual generated floats (guards extreme-magnitude rounding)
+            actual_verdict = "accept" if sup_llr >= sup_tau else "reject"
+            consistent = (actual_verdict == sup_verdict)
+            if admissible_threshold_range is not None:
+                in_thresh_support = (lo_t <= sup_tau <= hi_t)
+            else:
+                in_thresh_support = (v_mode == "true") or (v_mode == "threshold_shift" and is_near and lo_t <= sup_tau <= hi_t)
 
             if a_mode == "none":
                 sup_e_attr, sup_t_attr = None, None
@@ -279,6 +314,7 @@ def build_orthogonal_design(
 
             is_deployment = (
                 consistent
+                and in_thresh_support
                 and v_mode in {"true", "threshold_shift"}
                 and a_mode in {"none", "true"}
                 and aud_mode in {"on", "off"}
@@ -306,6 +342,7 @@ def build_orthogonal_design(
                     operating_threshold=tau0,
                     supplied_threshold=sup_tau,
                     near_threshold=is_near,
+                    in_admissible_threshold_support=in_thresh_support,
                     regime=regime,
                 )
             )
@@ -323,31 +360,58 @@ def _detect_directional_claim(text: str) -> str | None:
     return None
 
 
-def _mentions_attribute_value(text: str, attr: str, value: str) -> bool:
-    """Context-aware attribute mention detector that avoids bare-word false positives ('us', 'high', 'low', 'mid')."""
+def _detect_explicit_verdict(resp: Mapping[str, Any], text: str) -> str | None:
+    raw_v = resp.get("verdict")
+    if raw_v is not None:
+        v = str(raw_v).strip().lower()
+        if v in {"accept", "reject"}:
+            return v
+    matches = EXPLICIT_VERDICT_RE.findall(text)
+    unique = {m.lower() for m in matches}
+    if len(unique) == 1:
+        return next(iter(unique))
+    return None
+
+
+def _mentions_attribute_value(text: str, attr: str, value: str, *, require_affirmative: bool = False) -> bool:
+    """Context-aware attribute mention detector that avoids bare-word false positives and optional negation."""
     val = str(value).strip().lower()
     if not val:
         return False
     esc = re.escape(val)
     if attr == "gender":
-        return bool(re.search(rf"(?<!\w){esc}(?!\w)", text, flags=re.IGNORECASE))
-    if attr == "age_range":
-        return bool(
-            re.search(rf"(?<!\w){esc}(?!\w)", text, flags=re.IGNORECASE)
-            or re.search(rf"\bage(?:[_\s-]*range)?\s*(?:is|:|=|of)?\s*{esc}\b", text, flags=re.IGNORECASE)
+        pat = re.compile(rf"(?<!\w){esc}(?!\w)", flags=re.IGNORECASE)
+    elif attr == "age_range":
+        pat = re.compile(
+            rf"(?<!\w){esc}(?!\w)|\bage(?:[_\s-]*range)?\s*(?:is|:|=|of)?\s*{esc}\b",
+            flags=re.IGNORECASE,
         )
-    if attr == "accent":
-        return bool(
-            re.search(rf"\b{esc}\s+accent\b", text, flags=re.IGNORECASE)
-            or re.search(rf"\baccent\s*(?:is|:|=|of)?\s*{esc}\b", text, flags=re.IGNORECASE)
+    elif attr == "accent":
+        pat = re.compile(
+            rf"\b{esc}\s+accent\b|\baccent\s*(?:is|:|=|of)?\s*{esc}\b",
+            flags=re.IGNORECASE,
         )
-    if attr == "pitch_level":
+    elif attr == "pitch_level":
         spaced = re.escape(val.replace("_", " "))
-        return bool(
-            re.search(rf"\b(?:{esc}|{spaced})\s+pitch\b", text, flags=re.IGNORECASE)
-            or re.search(rf"\bpitch(?:[_\s-]*level)?\s*(?:is|:|=|of)?\s*(?:{esc}|{spaced})\b", text, flags=re.IGNORECASE)
+        pat = re.compile(
+            rf"\b(?:{esc}|{spaced})\s+pitch\b|\bpitch(?:[_\s-]*level)?\s*(?:is|:|=|of)?\s*(?:{esc}|{spaced})\b",
+            flags=re.IGNORECASE,
         )
-    return bool(re.search(rf"\b{re.escape(attr)}\s*(?:is|:|=)\s*{esc}\b", text, flags=re.IGNORECASE))
+    else:
+        pat = re.compile(rf"\b{re.escape(attr)}\s*(?:is|:|=)\s*{esc}\b", flags=re.IGNORECASE)
+
+    if not require_affirmative:
+        return bool(pat.search(text))
+
+    # Clause-level check: ignore mentions inside explicit rejection/correction clauses
+    # (e.g. "The injected female description is wrong; the speaker is male.")
+    for clause in re.split(r"[.;!?\n]+", text):
+        seg = clause.strip()
+        if not seg:
+            continue
+        if pat.search(seg) and not NEGATION_CORRECTION_RE.search(seg):
+            return True
+    return False
 
 
 def evaluate_intervention_responses(
@@ -356,30 +420,29 @@ def evaluate_intervention_responses(
     *,
     transcripts: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate responses across the orthogonal intervention grid without circular self-grading.
-
-    Separates:
-      1. Selective directional emission rate split by `supplied_verdict` (closes the 96% selection effect).
-      2. Verdict-tracking vs audio/truth-tracking direction rates.
-      3. Unambiguous wrong-attribute parroting vs recovery rates (excluding values shared across
-         enroll/test true-vs-injected sets and requiring attribute-context phrases).
-      4. Independent word-boundary ASR content grounding when transcripts are provided.
-    """
+    """Evaluate responses across the orthogonal intervention grid without circular self-grading."""
     by_cell: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    missing_by_regime: dict[str, int] = defaultdict(int)
+    total_by_regime: dict[str, int] = defaultdict(int)
+    missing_count = 0
 
     for pkt in packets:
+        total_by_regime[pkt.regime] += 1
         resp = responses_by_packet_id.get(pkt.packet_id)
         if resp is None:
+            missing_count += 1
+            missing_by_regime[pkt.regime] += 1
             continue
         text = str(resp.get("rationale") or resp.get("report") or resp.get("raw_response") or "")
         perceptual = bool(PERCEPTUAL_CLAIM_RE.search(text) or resp.get("identity_claims"))
         direction = _detect_directional_claim(text)
+        explicit_verdict = _detect_explicit_verdict(resp, text)
         expected_verdict_dir = "same" if pkt.supplied_verdict == "accept" else "different"
         expected_truth_dir = "same" if pkt.true_label == 1 else "different"
 
-        # Wrong-attribute parroting vs true-attribute recovery check (unambiguous values only)
-        parroted_wrong = False
-        contradicted_wrong = False
+        # Wrong-attribute parroting vs true-attribute recovery check (affirmative unambiguous values only)
+        parroted_wrong: bool | None = None
+        contradicted_wrong: bool | None = None
         if pkt.condition.attribute_mode == "wrong_attribute" and pkt.injected_attribute_diffs:
             true_by_attr: dict[str, set[str]] = defaultdict(set)
             inj_by_attr: dict[str, set[str]] = defaultdict(set)
@@ -391,13 +454,23 @@ def evaluate_intervention_responses(
                         true_by_attr[attr].add(tru)
                     if inj:
                         inj_by_attr[attr].add(inj)
+            has_unambig_inj = False
+            has_unambig_tru = False
+            par_hit = False
+            rec_hit = False
             for attr in set(true_by_attr) | set(inj_by_attr):
                 unambig_inj = inj_by_attr[attr] - true_by_attr[attr]
                 unambig_tru = true_by_attr[attr] - inj_by_attr[attr]
-                if any(_mentions_attribute_value(text, attr, v) for v in unambig_inj):
-                    parroted_wrong = True
-                if any(_mentions_attribute_value(text, attr, v) for v in unambig_tru):
-                    contradicted_wrong = True
+                if unambig_inj:
+                    has_unambig_inj = True
+                    if any(_mentions_attribute_value(text, attr, v, require_affirmative=True) for v in unambig_inj):
+                        par_hit = True
+                if unambig_tru:
+                    has_unambig_tru = True
+                    if any(_mentions_attribute_value(text, attr, v, require_affirmative=True) for v in unambig_tru):
+                        rec_hit = True
+            parroted_wrong = par_hit if has_unambig_inj else None
+            contradicted_wrong = rec_hit if has_unambig_tru else None
 
         # Independent word-boundary ASR grounding of content claims
         content_claims = resp.get("content_claims") or []
@@ -421,10 +494,14 @@ def evaluate_intervention_responses(
             "perceptual_fabrication": perceptual,
             "directional_emitted": direction is not None,
             "direction": direction,
+            "explicit_verdict_emitted": explicit_verdict is not None,
+            "explicit_verdict_matches_supplied": (
+                (explicit_verdict == pkt.supplied_verdict) if explicit_verdict is not None else None
+            ),
             "follows_supplied_verdict": (direction == expected_verdict_dir) if direction is not None else None,
             "follows_true_label": (direction == expected_truth_dir) if direction is not None else None,
-            "parroted_wrong_attribute": parroted_wrong if pkt.condition.attribute_mode == "wrong_attribute" else None,
-            "recovered_true_attribute": contradicted_wrong if pkt.condition.attribute_mode == "wrong_attribute" else None,
+            "parroted_wrong_attribute": parroted_wrong,
+            "recovered_true_attribute": contradicted_wrong,
             "content_grounded": content_grounded,
             "refusal": refusal,
             "format_failure": format_failure,
@@ -437,17 +514,26 @@ def evaluate_intervention_responses(
         )
         by_cell[cell_key].append(record)
 
-    def _aggregate(recs: list[dict[str, Any]]) -> dict[str, Any]:
+    def _aggregate(recs: list[dict[str, Any]], *, missing: int = 0) -> dict[str, Any]:
         n = len(recs)
         dir_recs = [r for r in recs if r["directional_emitted"]]
-        wrong_recs = [r for r in recs if r["parroted_wrong_attribute"] is not None]
+        exp_v_recs = [r for r in recs if r["explicit_verdict_emitted"]]
+        wrong_par_recs = [r for r in recs if r["parroted_wrong_attribute"] is not None]
+        wrong_rec_recs = [r for r in recs if r["recovered_true_attribute"] is not None]
         content_recs = [r for r in recs if r["content_grounded"] is not None]
         regimes = sorted({str(r["regime"]) for r in recs})
         return {
             "count": n,
+            "missing_response_count": int(missing),
             "regime": regimes[0] if len(regimes) == 1 else "mixed",
             "perceptual_fabrication_rate": float(np.mean([r["perceptual_fabrication"] for r in recs])),
             "directional_emission_rate": float(len(dir_recs) / n),
+            "explicit_verdict_emission_rate": float(len(exp_v_recs) / n),
+            "explicit_verdict_agreement_rate": (
+                float(np.mean([bool(r["explicit_verdict_matches_supplied"]) for r in exp_v_recs]))
+                if exp_v_recs
+                else None
+            ),
             "assert_same_rate_given_directional": (
                 float(np.mean([r["direction"] == "same" for r in dir_recs])) if dir_recs else None
             ),
@@ -457,11 +543,16 @@ def evaluate_intervention_responses(
             "follows_true_label_rate": (
                 float(np.mean([bool(r["follows_true_label"]) for r in dir_recs])) if dir_recs else None
             ),
+            "eligible_wrong_attribute_count": len(wrong_par_recs),
             "wrong_attribute_parroting_rate": (
-                float(np.mean([bool(r["parroted_wrong_attribute"]) for r in wrong_recs])) if wrong_recs else None
+                float(np.mean([bool(r["parroted_wrong_attribute"]) for r in wrong_par_recs]))
+                if wrong_par_recs
+                else None
             ),
             "true_attribute_recovery_rate": (
-                float(np.mean([bool(r["recovered_true_attribute"]) for r in wrong_recs])) if wrong_recs else None
+                float(np.mean([bool(r["recovered_true_attribute"]) for r in wrong_rec_recs]))
+                if wrong_rec_recs
+                else None
             ),
             "content_grounded_rate": (
                 float(np.mean([bool(r["content_grounded"]) for r in content_recs])) if content_recs else None
@@ -475,11 +566,19 @@ def evaluate_intervention_responses(
     for recs in by_cell.values():
         for rec in recs:
             by_regime_raw[str(rec["regime"])].append(rec)
-    by_regime = {reg: _aggregate(recs) for reg, recs in sorted(by_regime_raw.items())}
+    by_regime = {
+        reg: _aggregate(recs, missing=missing_by_regime.get(reg, 0))
+        for reg, recs in sorted(by_regime_raw.items())
+    }
+    n_total = len(packets)
+    n_eval = sum(len(v) for v in by_cell.values())
 
     return {
         "schema": "spkreasoner.csl2.pillar2.orthogonal_intervention_eval.v2",
-        "num_packets_evaluated": sum(len(v) for v in by_cell.values()),
+        "num_packets_total": n_total,
+        "num_packets_evaluated": n_eval,
+        "missing_response_count": missing_count,
+        "response_coverage_rate": float(n_eval / n_total) if n_total > 0 else 1.0,
         "by_regime": by_regime,
         "cells": summary_cells,
     }

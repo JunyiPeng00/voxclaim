@@ -27,9 +27,13 @@ def fit_named_subspace(
     gram = x.T @ x + float(ridge) * np.eye(x.shape[1], dtype=np.float64)
     coef = np.linalg.solve(gram, x.T @ centered)
     u, singular, _vt = np.linalg.svd(coef.T, full_matrices=False)
-    rank = int(max(1, np.sum(singular >= singular[0] * float(svd_rel_tol)))) if singular.size else 1
-    rank = min(rank, y.shape[1], x.shape[1])
-    basis = u[:, :rank]
+    if singular.size == 0 or float(singular[0]) <= 1e-12:
+        rank = 0
+        basis = np.zeros((y.shape[1], 0), dtype=np.float64)
+    else:
+        rank = int(np.sum(singular > singular[0] * float(svd_rel_tol)))
+        rank = min(rank, y.shape[1], x.shape[1])
+        basis = u[:, :rank]
     return {
         "embedding_mean": emb_mean,
         "basis": basis,

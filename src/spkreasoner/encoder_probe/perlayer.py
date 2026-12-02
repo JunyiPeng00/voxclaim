@@ -111,15 +111,21 @@ def embed(args: argparse.Namespace) -> int:
         nonlocal batch, layer_names, feature_dim
         if not batch:
             return
+        pending = batch
+        batch = []
         with torch.inference_mode():
             outputs = adapter.encode_batch(
-                [item["waveform"] for item in batch],
-                [int(item["sample_rate"]) for item in batch],
+                [item["waveform"] for item in pending],
+                [int(item["sample_rate"]) for item in pending],
                 to_cpu=True,
             )
-        if len(outputs) != len(batch):
-            raise RuntimeError(f"Adapter returned {len(outputs)} outputs for batch of {len(batch)}")
-        for item, output in zip(batch, outputs, strict=True):
+        if len(outputs) != len(pending):
+            raise RuntimeError(f"Adapter returned {len(outputs)} outputs for batch of {len(pending)}")
+        staged_means: list[torch.Tensor] = []
+        staged_records: list[dict[str, Any]] = []
+        local_layer_names = list(layer_names)
+        local_feature_dim = feature_dim
+        for item, output in zip(pending, outputs, strict=True):
             sequence = output.sequence
             if sequence.ndim != 3:
                 raise RuntimeError(f"Adapter returned {tuple(sequence.shape)}; expected [layers, frames, dim]")
@@ -127,20 +133,25 @@ def embed(args: argparse.Namespace) -> int:
                 raise RuntimeError(
                     f"{args.encoder} hidden-state layer count mismatch: got {int(sequence.shape[0])}, expected {expected_layers}"
                 )
-            if not layer_names:
-                layer_names = [str(name) for name in output.layer_names]
-            elif len(output.layer_names) != len(layer_names):
+            out_names = [str(name) for name in output.layer_names]
+            if not local_layer_names:
+                local_layer_names = out_names
+            elif out_names != local_layer_names:
                 raise RuntimeError(
-                    f"{args.encoder} layer-name count changed from {len(layer_names)} to {len(output.layer_names)}"
+                    f"{args.encoder} layer names changed from {local_layer_names} to {out_names}"
                 )
             current_dim = int(sequence.shape[2])
-            if feature_dim is None:
-                feature_dim = current_dim
-            elif current_dim != feature_dim:
-                raise RuntimeError(f"{args.encoder} feature dim changed from {feature_dim} to {current_dim}")
-            means.append(normalize_layer_means(sequence))
-            written_records.append({"utt_id": item["utt_id"], "speaker_id": item["speaker_id"]})
-        batch = []
+            if local_feature_dim is None:
+                local_feature_dim = current_dim
+            elif current_dim != local_feature_dim:
+                raise RuntimeError(f"{args.encoder} feature dim changed from {local_feature_dim} to {current_dim}")
+            staged_means.append(normalize_layer_means(sequence))
+            staged_records.append({"utt_id": item["utt_id"], "speaker_id": item["speaker_id"]})
+        # Commit atomically only after the entire batch validates cleanly
+        layer_names = local_layer_names
+        feature_dim = local_feature_dim
+        means.extend(staged_means)
+        written_records.extend(staged_records)
 
     try:
         for index, record in enumerate(selected, start=1):
@@ -266,6 +277,9 @@ def cohort_stats_all_layers(
     mean_sum_by_layer: dict[int, np.ndarray] = {}
     mean_count = 0
     num_layers: int | None = None
+    expected_dim: int | None = None
+    expected_layer_names: list[str] | None = None
+    seen_utts: set[str] = set()
 
     for path in paths:
         payload = load_feature_shard(path, map_location="cpu", weights_only=weights_only)
@@ -274,16 +288,32 @@ def cohort_stats_all_layers(
             raise RuntimeError(f"{path} means shape {tuple(means.shape)}; expected [utts, layers, dim]")
         l_count = int(means.shape[1])
         dim = int(means.shape[2])
+        shard_layer_names = [str(x) for x in payload.get("layer_names", [])]
         if num_layers is None:
             num_layers = l_count
+            expected_dim = dim
+            expected_layer_names = shard_layer_names
             for li in range(num_layers):
                 sums_by_layer[li] = {}
                 mean_sum_by_layer[li] = np.zeros(dim, dtype=np.float64)
-        elif l_count != num_layers:
-            raise RuntimeError(f"{path} has {l_count} layers; expected {num_layers}")
+        else:
+            if l_count != num_layers:
+                raise RuntimeError(f"{path} has {l_count} layers; expected {num_layers}")
+            if dim != expected_dim:
+                raise RuntimeError(f"{path} has feature dim {dim}; expected {expected_dim}")
+            if expected_layer_names and shard_layer_names and shard_layer_names != expected_layer_names:
+                raise RuntimeError(f"{path} layer_names mismatch: {shard_layer_names} != {expected_layer_names}")
+
+        utt_ids = [str(item) for item in payload.get("utt_ids", [])]
+        for uid in utt_ids:
+            if uid in seen_utts:
+                raise RuntimeError(f"Duplicate utterance id {uid!r} across cohort shards (found in {path})")
+            seen_utts.add(uid)
 
         arr = means.float().cpu().numpy().astype(np.float32)
         speaker_ids = [str(item) for item in payload["speaker_ids"]]
+        if len(speaker_ids) != int(arr.shape[0]):
+            raise RuntimeError(f"{path} speaker_ids length {len(speaker_ids)} != means rows {int(arr.shape[0])}")
         mean_count += int(arr.shape[0])
         for spk in speaker_ids:
             counts[spk] += 1
@@ -317,7 +347,7 @@ def cohort_stats_for_layer(paths: list[Path], layer_index: int) -> tuple[list[st
     mean_sum: np.ndarray | None = None
     mean_count = 0
     for path in paths:
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload = load_feature_shard(path, map_location="cpu", weights_only=True)
         means = payload["means"]
         if means.ndim != 3:
             raise RuntimeError(f"{path} means shape {tuple(means.shape)}; expected [utts, layers, dim]")

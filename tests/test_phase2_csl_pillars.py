@@ -200,7 +200,7 @@ def test_pillar1_verbalizability_bound_raw_t1_and_reference_narrator() -> None:
     tmpl_pkt = DeterministicTemplateNarrator().narrate({}, trace, [], calibration=bundle)
     assert ref_pkt.conflict_present is True
     assert ref_pkt.residual_disclosure_present is True
-    assert "un-nameable residual" in ref_pkt.report.lower()
+    assert "residual beyond the measured attribute inventory" in ref_pkt.report.lower()
     assert len(ref_pkt.claim_links) >= 6
 
     comp = compare_narrators_matched_coverage(

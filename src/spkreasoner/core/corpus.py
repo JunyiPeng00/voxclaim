@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,10 +80,14 @@ def load_utterance_manifest(
     """Load utterances from JSONL, TSV/CSV, or Kaldi wav.scp (+ optional utt2spk)."""
     p = Path(path)
     records: list[UtteranceRecord] = []
+    seen_ids: set[str] = set()
     suffix = p.suffix.lower()
     if suffix == ".jsonl":
         for row in iter_jsonl(p):
             utt_id = str(row["utt_id"])
+            if utt_id in seen_ids:
+                raise ValueError(f"Duplicate utterance id {utt_id!r} in {p}")
+            seen_ids.add(utt_id)
             spk_id = str(row.get("speaker_id") or row.get("spk_id") or "")
             aud = str(row.get("audio_path") or row.get("wav_path") or row.get("path") or "")
             meta = {
@@ -107,8 +112,16 @@ def load_utterance_manifest(
         with p.open("r", encoding="utf-8", newline="") as handle:
             for row in csv.DictReader(handle, delimiter=delim):
                 utt_id = str(row["utt_id"])
+                if utt_id in seen_ids:
+                    raise ValueError(f"Duplicate utterance id {utt_id!r} in {p}")
+                seen_ids.add(utt_id)
                 spk_id = str(row.get("speaker_id") or row.get("spk_id") or "")
                 aud = str(row.get("audio_path") or row.get("wav_path") or row.get("path") or "")
+                meta = {
+                    k: v
+                    for k, v in row.items()
+                    if k not in {"utt_id", "speaker_id", "spk_id", "audio_path", "wav_path", "path", "corpus", "is_celebrity"}
+                }
                 records.append(
                     UtteranceRecord(
                         utt_id=utt_id,
@@ -116,6 +129,7 @@ def load_utterance_manifest(
                         audio_path=aud,
                         corpus=str(row.get("corpus") or corpus),
                         is_celebrity=_parse_bool(row.get("is_celebrity"), is_celebrity),
+                        metadata=meta,
                     )
                 )
         return records
@@ -127,17 +141,25 @@ def load_utterance_manifest(
             for line in handle:
                 parts = line.strip().split(None, 1)
                 if len(parts) == 2:
+                    if parts[0] in spk_map and spk_map[parts[0]] != parts[1]:
+                        raise ValueError(f"Conflicting duplicate utt2spk entry for {parts[0]!r}")
                     spk_map[parts[0]] = parts[1]
     with p.open("r", encoding="utf-8") as handle:
         for line in handle:
             parts = line.strip().split(None, 1)
             if len(parts) == 2:
                 utt_id, aud = parts
+                aud_clean = aud.strip()
+                if aud_clean.endswith("|") or "|" in aud_clean:
+                    raise ValueError(f"Unsupported Kaldi command-pipe wav.scp entry for {utt_id!r}: {aud_clean!r}")
+                if utt_id in seen_ids:
+                    raise ValueError(f"Duplicate utterance id {utt_id!r} in {p}")
+                seen_ids.add(utt_id)
                 records.append(
                     UtteranceRecord(
                         utt_id=utt_id,
                         speaker_id=spk_map.get(utt_id, ""),
-                        audio_path=aud.strip(),
+                        audio_path=aud_clean,
                         corpus=corpus,
                         is_celebrity=is_celebrity,
                     )
@@ -165,13 +187,23 @@ def _decode_wav_stdlib(data: bytes) -> tuple[np.ndarray, int]:
     return arr.astype(np.float32), sr
 
 
-def _resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+def _resample_bandlimited(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Anti-aliased polyphase resampling using scipy.signal.resample_poly."""
+    if int(src_sr) <= 0 or int(dst_sr) <= 0:
+        raise ValueError(f"sample rates must be positive integers, got src_sr={src_sr}, dst_sr={dst_sr}")
     if src_sr == dst_sr or wav.size == 0:
         return wav.astype(np.float32, copy=False)
-    n_out = max(1, int(round(wav.size * float(dst_sr) / float(src_sr))))
-    x_old = np.linspace(0.0, 1.0, wav.size, endpoint=False)
-    x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
-    return np.interp(x_new, x_old, wav).astype(np.float32)
+    try:
+        from scipy.signal import resample_poly
+    except ImportError as exc:
+        raise ImportError(
+            "scipy.signal.resample_poly is required for anti-aliased resampling"
+        ) from exc
+    g = math.gcd(int(src_sr), int(dst_sr))
+    up = int(dst_sr) // g
+    down = int(src_sr) // g
+    out = resample_poly(wav.astype(np.float64, copy=False), up, down)
+    return np.asarray(out, dtype=np.float32)
 
 
 class AudioManifestResolver:
@@ -187,7 +219,12 @@ class AudioManifestResolver:
         if isinstance(records, Mapping):
             self.records: dict[str, UtteranceRecord] = {str(k): v for k, v in records.items()}
         else:
-            self.records = {rec.utt_id: rec for rec in records}
+            rec_map: dict[str, UtteranceRecord] = {}
+            for rec in records:
+                if rec.utt_id in rec_map:
+                    raise ValueError(f"Duplicate utterance id {rec.utt_id!r} in AudioManifestResolver")
+                rec_map[rec.utt_id] = rec
+            self.records = rec_map
         self.root_dir = Path(root_dir) if root_dir is not None else None
         self._lmdb_paths = [Path(p) for p in (lmdb_paths or [])]
         self._lmdb_envs: list[Any] = []
@@ -218,6 +255,8 @@ class AudioManifestResolver:
             return _decode_wav_stdlib(payload)
 
     def load_audio(self, utt_id: str, *, target_sr: int = 16000) -> tuple[np.ndarray, int]:
+        if int(target_sr) <= 0:
+            raise ValueError(f"target_sr must be positive, got {target_sr}")
         rec = self.records.get(str(utt_id))
         if rec is not None and rec.audio_path:
             p = Path(rec.audio_path)
@@ -225,7 +264,7 @@ class AudioManifestResolver:
                 p = self.root_dir / p
             if p.exists():
                 wav, sr = self._decode_bytes(p.read_bytes())
-                return _resample_linear(wav, sr, int(target_sr)), int(target_sr)
+                return _resample_bandlimited(wav, sr, int(target_sr)), int(target_sr)
         self._ensure_lmdb()
         key_bytes = str(utt_id).encode("utf-8")
         for env in self._lmdb_envs:
@@ -233,7 +272,7 @@ class AudioManifestResolver:
                 raw = txn.get(key_bytes)
                 if raw is not None:
                     wav, sr = self._decode_bytes(raw)
-                    return _resample_linear(wav, sr, int(target_sr)), int(target_sr)
+                    return _resample_bandlimited(wav, sr, int(target_sr)), int(target_sr)
         raise FileNotFoundError(f"audio not found for utt_id={utt_id!r}")
 
     def close(self) -> None:

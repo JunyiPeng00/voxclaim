@@ -42,29 +42,27 @@ def parse_planner_actions(text: str) -> list[str]:
 
     actions: list[str] = []
 
-    def add_payload(payload: Any) -> None:
+    def parse_payload(payload: Any) -> list[str]:
         if isinstance(payload, list):
+            out: list[str] = []
             for item in payload:
-                add_payload(item)
-            return
+                out.extend(parse_payload(item))
+            return out
         if not isinstance(payload, Mapping):
             raise ValueError(f"planner payload is not an object: {payload!r}")
         raw = str(payload.get("action") or payload.get("tool") or payload.get("name") or "").strip()
         args = payload.get("arguments") if isinstance(payload.get("arguments"), Mapping) else {}
         tier = str(payload.get("tier") or args.get("tier") or "").strip()
         if raw.upper() == "STOP":
-            actions.append("STOP")
-            return
+            return ["STOP"]
         if raw.startswith("compare_"):
             parsed_tier = raw.split("_", 1)[1]
             if parsed_tier in TIERS:
-                actions.append(f"compare_{parsed_tier}")
-                return
+                return [f"compare_{parsed_tier}"]
             raise ValueError(f"unknown compare tier in planner action: {payload!r}")
         if raw.lower() in _ALLOWED_REVEAL_VERBS:
             if tier in TIERS:
-                actions.append(f"compare_{tier}")
-                return
+                return [f"compare_{tier}"]
             raise ValueError(f"missing or invalid tier for reveal action: {payload!r}")
         raise ValueError(f"unknown planner action: {payload!r}")
 
@@ -74,7 +72,7 @@ def parse_planner_actions(text: str) -> list[str]:
     for fragment in fragments:
         for candidate in _iter_json_values(fragment):
             try:
-                add_payload(candidate)
+                actions.extend(parse_payload(candidate))
             except Exception as exc:
                 errors.append(str(exc))
     deduped: list[str] = []

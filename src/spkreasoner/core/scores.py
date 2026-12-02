@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Sequence
 
 import numpy as np
@@ -30,6 +31,12 @@ def topn_side_stats(
     """Compute top-N adaptive cohort mean/std, optionally excluding own-speaker cohort rows."""
     if cohort_normed.shape[0] == 0:
         raise ValueError("cohort_normed must be non-empty")
+    if int(chunk_size) <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if not (math.isfinite(float(std_floor)) and float(std_floor) > 0.0):
+        raise ValueError(f"std_floor must be finite and > 0, got {std_floor}")
+    if (utt_speakers is None) != (cohort_speakers is None):
+        raise ValueError("utt_speakers and cohort_speakers must either both be provided or both be None")
     exclude_own = utt_speakers is not None and cohort_speakers is not None
     if exclude_own:
         if len(utt_speakers) != normed.shape[0]:
@@ -39,12 +46,13 @@ def topn_side_stats(
         cohort_idx_by_spk: dict[str, list[int]] = {}
         for idx, spk in enumerate(cohort_speakers):
             cohort_idx_by_spk.setdefault(str(spk), []).append(idx)
+        max_self_cols = max((len(cohort_idx_by_spk.get(str(s), ())) for s in utt_speakers), default=0)
     else:
         cohort_idx_by_spk = {}
+        max_self_cols = 0
 
     means = np.empty(normed.shape[0], dtype=np.float32)
     stds = np.empty(normed.shape[0], dtype=np.float32)
-    max_self_cols = max((len(cols) for cols in cohort_idx_by_spk.values()), default=0) if exclude_own else 0
     max_cohort = cohort_normed.shape[0] - max_self_cols if exclude_own else cohort_normed.shape[0]
     k = min(int(top_n), max_cohort)
     if k <= 0:

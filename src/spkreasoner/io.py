@@ -23,13 +23,13 @@ def load_jsonl(path: Path | str) -> list[dict[str, Any]]:
     return list(iter_jsonl(path))
 
 
-def write_json(path: Path | str, payload: Any) -> None:
+def write_json(path: Path | str, payload: Any, *, allow_nan: bool = False) -> None:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = _unique_tmp_path(out)
     try:
         tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=allow_nan) + "\n",
             encoding="utf-8",
         )
         tmp.replace(out)
@@ -39,14 +39,14 @@ def write_json(path: Path | str, payload: Any) -> None:
         raise
 
 
-def write_jsonl(path: Path | str, rows: Iterable[dict[str, Any]]) -> None:
+def write_jsonl(path: Path | str, rows: Iterable[dict[str, Any]], *, allow_nan: bool = False) -> None:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = _unique_tmp_path(out)
     try:
         with tmp.open("w", encoding="utf-8") as handle:
             for row in rows:
-                handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+                handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=allow_nan) + "\n")
         tmp.replace(out)
     except Exception:
         if tmp.exists():

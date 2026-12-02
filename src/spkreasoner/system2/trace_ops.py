@@ -32,6 +32,38 @@ PERCEPTUAL_CLAIM_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+PERCEPTUAL_DISCLAIMER_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\bno\s+(?:auditory|perceptual|subjective\s+listening)\s+(?:impression|claim|evidence|judgment)s?\b"
+    r"(?:[^.;!?\n]{0,50}\b(?:asserted|claimed|made|used|relied|beyond)\b)?"
+    r"|\b(?:do(?:es)?\s+not|never|not)\s+(?:assert|claim|make|rely\s+on|listen|hear)\b"
+    r"[^.;!?\n]{0,50}\b(?:auditory|perceptual|listening|by\s+ear|raw\s+audio)\b"
+    r"|\bwithout\s+(?:any\s+)?(?:auditory|perceptual|listening)\s+(?:impression|claim|inspection)s?\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_perceptual_claim(text: str) -> re.Match[str] | None:
+    """Assertion-aware detector for perceptual audio claims.
+
+    Ignores explicit scoped disclaimer clauses (e.g., 'no auditory impression beyond tool outputs
+    is asserted') while still flagging positive perceptual claims anywhere else in the report.
+    """
+    for clause in re.split(r"[.;!?\n]+", str(text or "")):
+        seg = clause.strip()
+        if not seg:
+            continue
+        if PERCEPTUAL_DISCLAIMER_CLAUSE_RE.search(seg):
+            # Strip only the disclaimer phrase so a mixed clause like
+            # 'no auditory impression is asserted, yet the voices sound alike' is still caught.
+            remainder = PERCEPTUAL_DISCLAIMER_CLAUSE_RE.sub(" ", seg)
+            match = PERCEPTUAL_CLAIM_RE.search(remainder)
+        else:
+            match = PERCEPTUAL_CLAIM_RE.search(seg)
+        if match:
+            return match
+    return None
 
 
 def format_float(value: Any, places: int = 6) -> str:
@@ -185,7 +217,8 @@ def rendered_report(
     decision = trace.get("decision") or {}
     revealed = list(plan.get("revealed_tiers") or [])
     path = " -> ".join(f"compare_{tier}" for tier in revealed)
-    conflict = bool(plan.get("conflict_flag"))
+    evidence_list = list(trace.get("evidence") or [])
+    conflict = conflict_flag(evidence_list, calibration) if calibration is not None else bool(plan.get("conflict_flag"))
     lines = [
         f"Investigation path: {path}.",
     ]
@@ -238,7 +271,7 @@ def faithfulness_check(
     decision = trace.get("decision") or {}
     if str(decision.get("label")) != binary_label(float(decision.get("log_lr", 0.0))):
         failures.append("verdict_mismatch")
-    perceptual_match = PERCEPTUAL_CLAIM_RE.search(report)
+    perceptual_match = detect_perceptual_claim(report)
     if perceptual_match:
         failures.append("perceptual_audio_claim")
         details["perceptual_match"] = perceptual_match.group(0)

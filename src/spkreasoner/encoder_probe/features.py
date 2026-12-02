@@ -86,18 +86,33 @@ def iter_feature_items(paths: list[Path], need_sequences: bool = False):
 
 def load_mean_embeddings_by_layer(paths: list[Path]) -> tuple[list[str], dict[str, str], np.ndarray, list[str]]:
     utt_ids: list[str] = []
+    seen_utts: set[str] = set()
     speakers: dict[str, str] = {}
     chunks: list[np.ndarray] = []
     layer_names: list[str] = []
+    expected_tail_shape: tuple[int, ...] | None = None
     for path in paths:
         payload = load_feature_shard(path)
+        shard_layers = [str(x) for x in payload.get("layer_names", [])]
         if not layer_names:
-            layer_names = [str(x) for x in payload.get("layer_names", [])]
+            layer_names = shard_layers
+        elif shard_layers and shard_layers != layer_names:
+            raise RuntimeError(f"Layer-name mismatch in {path}: {shard_layers} != {layer_names}")
         ids = [str(x) for x in payload["utt_ids"]]
         spks = [str(x) for x in payload["speaker_ids"]]
         means = payload["means"].float().cpu().numpy().astype(np.float32)
-        utt_ids.extend(ids)
-        speakers.update({utt_id: speaker for utt_id, speaker in zip(ids, spks, strict=True)})
+        if expected_tail_shape is None:
+            expected_tail_shape = tuple(means.shape[1:])
+        elif tuple(means.shape[1:]) != expected_tail_shape:
+            raise RuntimeError(
+                f"Feature shape mismatch in {path}: got {tuple(means.shape[1:])}, expected {expected_tail_shape}"
+            )
+        for utt_id, speaker in zip(ids, spks, strict=True):
+            if utt_id in seen_utts:
+                raise RuntimeError(f"Duplicate utterance id {utt_id!r} across feature shards (found in {path})")
+            seen_utts.add(utt_id)
+            utt_ids.append(utt_id)
+            speakers[utt_id] = speaker
         chunks.append(means)
     if not chunks:
         raise FileNotFoundError("No feature shards found")

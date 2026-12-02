@@ -126,17 +126,22 @@ def test_pillar2_positivity_regimes_threshold_shift_and_manipulation_checks() ->
         threshold_shift_margin=1.0,
         seed=42,
     )
-    # Check threshold_shift stays in deployment_support with valid positivity consistency
+    # Near-threshold threshold_shift stays in deployment_support; out-of-support threshold_shift moves to stress_test
     ts_true_attr = [
         p for p in pkts if p.condition.verdict_mode == "threshold_shift" and p.condition.attribute_mode == "true"
     ]
     assert len(ts_true_attr) == 2
     for p in ts_true_attr:
-        assert p.regime == "deployment_support"
         assert p.verdict_llr_consistent is True
         expected_v = "accept" if p.supplied_llr >= p.supplied_threshold else "reject"
         assert p.supplied_verdict == expected_v
         assert p.supplied_verdict != p.backend_verdict
+        if p.trial_id == "t_near":
+            assert p.in_admissible_threshold_support is True
+            assert p.regime == "deployment_support"
+        else:
+            assert p.in_admissible_threshold_support is False
+            assert p.regime == "stress_test"
     # Near-threshold flag set accurately
     assert all(p.near_threshold for p in pkts if p.trial_id == "t_near")
     assert all(not p.near_threshold for p in pkts if p.trial_id == "t_far")

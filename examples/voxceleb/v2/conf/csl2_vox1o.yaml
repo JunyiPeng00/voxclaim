@@ -1,0 +1,54 @@
+# WeSpeaker-style declarative recipe config for VoxCeleb1-O CSL 2.0 evaluation.
+# Note: External dataset/checkpoint paths remain governed solely by configs/paths.yaml.
+
+recipe:
+  corpus: voxceleb1_o
+  version: v2_csl2
+  seed: 606060
+
+pillar1:
+  backends:
+    - logistic
+    - hist_gbdt
+    - mlp
+  n_splits: 5
+  cv_disjointness: dual_endpoint_strict
+  attribute_inventory:
+    - gender
+    - age_range
+    - accent
+    - pitch_level
+    - VQ25
+    - F0_CREPE
+    - LTF24
+
+pillar2:
+  verdict_modes:
+    - true
+    - threshold_shift
+    - inconsistent_with_llr
+  attribute_modes:
+    - none
+    - true
+    - wrong_attribute
+  audio_modes:
+    - on
+    - off
+  operating_threshold: 0.0
+  near_threshold_delta: 1.5
+  threshold_shift_margin: 1.0
+
+pillar3:
+  test_fraction: 0.30
+  nonlinear_backend: rbf_svc
+  n_splits: 5
+
+over_reliance:
+  n_total: 300
+  backend_error_min_fraction: 0.50
+  n_raters: 3
+  randomize_conditions:
+    - verdict_only
+    - reference_traceable
+    - audio_llm_fabricated
+  strict_blinding: true

@@ -217,11 +217,11 @@ def test_pillar3_control_task_mdl_leace_and_decoder_hooks() -> None:
     erased_out = er_out.erase_numpy(outlier_reps)
     cov_out = ((erased_out - erased_out.mean(axis=0)).T @ (z - z.mean(axis=0))) / float(labels.size)
     assert float(np.max(np.abs(cov_out))) < 1e-10
-    # Confirm old eig_rel_tol=1e-8 would have failed to erase this massive-activation case
+    # Affine-equivariant diagonal preconditioning preserves exact erasure even at coarse eig_rel_tol=1e-8
     er_old = fit_leace_eraser(outlier_reps, labels, eig_rel_tol=1e-8)
     erased_old = er_old.erase_numpy(outlier_reps)
     cov_old = ((erased_old - erased_old.mean(axis=0)).T @ (z - z.mean(axis=0))) / float(labels.size)
-    assert float(np.max(np.abs(cov_old))) > 1e-3
+    assert float(np.max(np.abs(cov_old))) < 1e-10
 
     # 4. DecoderHookController live capture, LEACE erasure, and audio-token patching on a 2-layer module
     class _ToyBlock(torch.nn.Module):
@@ -272,9 +272,9 @@ def test_pillar3_control_task_mdl_leace_and_decoder_hooks() -> None:
         out_patched = decoder(x_recip)
         assert torch.allclose(out_patched[:, 0:1, :], x_donor[:, 0:1, :], atol=1e-5)
         assert torch.allclose(out_patched[:, 1:2, :], x_recip[:, 1:2, :], atol=1e-5)
-        # Incremental KV-cache decode step (seq_len=1, slice outside range) is a safe no-op
+        # Non-strict mode skips out-of-range slice safely; strict mode fails fast (verified in Phase 5)
         ctrl.remove()
-        ctrl.attach_audio_token_patch({0: donor_l0}, token_slice=slice(5, 8))
+        ctrl.attach_audio_token_patch({0: donor_l0}, token_slice=slice(5, 8), strict=False)
         x_step = torch.randn(1, 1, d)
         assert torch.allclose(decoder(x_step), x_step)
 

@@ -38,11 +38,22 @@ def average_state_dicts(state_dicts: Sequence[Mapping[str, torch.Tensor]]) -> di
     n = float(len(state_dicts))
     for key in keys:
         tensors = [sd[key].detach().cpu() for sd in state_dicts]
+        ref_shape = tuple(tensors[0].shape)
+        ref_dtype = tensors[0].dtype
+        for idx, tensor in enumerate(tensors[1:], start=1):
+            if tuple(tensor.shape) != ref_shape:
+                raise ValueError(
+                    f"checkpoint tensor shape mismatch for {key!r}: index 0 has {ref_shape}, index {idx} has {tuple(tensor.shape)}"
+                )
+            if tensor.dtype != ref_dtype:
+                raise ValueError(
+                    f"checkpoint tensor dtype mismatch for {key!r}: index 0 has {ref_dtype}, index {idx} has {tensor.dtype}"
+                )
         if tensors[0].is_floating_point():
             acc = torch.zeros_like(tensors[0], dtype=torch.float64)
             for tensor in tensors:
                 acc += tensor.to(dtype=torch.float64)
-            avg[key] = (acc / n).to(dtype=tensors[0].dtype)
+            avg[key] = (acc / n).to(dtype=ref_dtype)
         else:
             avg[key] = tensors[-1].clone()
     return avg

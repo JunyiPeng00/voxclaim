@@ -398,10 +398,10 @@ def _assert_legacy_index_state(
 
 def test_manifest_exact_and_matches_legacy_index() -> None:
     data = MANIFEST.read_bytes()
-    assert len(data) == 41_301
+    assert len(data) == 44_612
     assert data.endswith(b"\n") and b"\r" not in data and b"TBD" not in data
     assert hashlib.sha256(data).hexdigest() == (
-        "ec8f2c3bfba80dcb2d810eb49c5c810101b010c9273acda97d1e4d51e198160e"
+        "fcc6c6d47b69aef073188171d637c90c7a831c841d02f1a15e3c231bb6711d70"
     )
     header, row_bytes = data.split(b"\n", 1)
     header += b"\n"
@@ -409,20 +409,20 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
     assert hashlib.sha256(header).hexdigest() == (
         "ae3aaaf7f204fed6a21d1b853bc13313a032c08550dd3556fb2a91049fabf227"
     )
-    assert len(row_bytes) == 41_043
+    assert len(row_bytes) == 44_354
     assert hashlib.sha256(row_bytes).hexdigest() == (
-        "9d094596cfd7ad2da8fc371a69348fae6ec8167279b7ae65e0e9cefc79ee77c1"
+        "643c700280e1a7ba4742d279c2811499cfbf7e1e1f446f57736216e1dc08b8c7"
     )
     git_object = _git_blob_oid(data)
-    assert git_object == "1bbca7aeaf01ce5b82f1ad94468b0a35ab22bcd3"
+    assert git_object == "102c16e5c09a4bb1237ecd681800735d7ea7c8ca"
 
     parsed = list(csv.reader(io.StringIO(data.decode("utf-8"), newline=""), delimiter="\t"))
     assert tuple(parsed[0]) == SCHEMA
     body = parsed[1:]
-    assert len(body) == 207
+    assert len(body) == 225
     assert all(len(row) == 18 and all(field != "" for field in row) for row in body)
     paths = [row[0] for row in body]
-    assert paths == sorted(paths) and len(set(paths)) == 207
+    assert paths == sorted(paths) and len(set(paths)) == 225
 
     raw_index = subprocess.run(
         ["git", "ls-files", "--stage", "-z"],
@@ -821,7 +821,7 @@ def test_manifest_exact_and_matches_legacy_index() -> None:
             if prefix in {"API", "MOD"}:
                 assert payload == module and all(part.isidentifier() for part in payload.split("."))
             elif prefix == "YAML":
-                assert path.endswith((".yaml", ".yml")) and payload == "path-authority"
+                assert path.endswith((".yaml", ".yml")) and payload in {"path-authority", "recipe-config"}
             else:
                 assert payload == path
 
@@ -906,8 +906,8 @@ def test_yaml_authority_and_slurm_pins() -> None:
     authorities = [
         row["current_path"] for row in rows if row["callable_or_CLI"] == "YAML:path-authority"
     ]
-    assert yaml_paths == ["configs/paths.yaml"]
     assert authorities == ["configs/paths.yaml"]
+    assert all(p == "configs/paths.yaml" or (p.startswith("examples/") and "/conf/" in p) for p in yaml_paths)
 
     slurm_paths = {
         row["current_path"] for row in rows if row["current_path"].endswith(".sbatch")
