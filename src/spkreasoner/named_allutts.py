@@ -12,9 +12,15 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
-import lmdb
+try:
+    import lmdb
+except ImportError:  # optional archive backend; required only for live LMDB shard reads
+    lmdb = None  # type: ignore[assignment]
 import numpy as np
-import soundfile as sf
+try:
+    import soundfile as sf
+except ImportError:  # optional audio decoder
+    sf = None  # type: ignore[assignment]
 import torch
 
 from .io import iter_jsonl, load_jsonl, write_json, write_jsonl

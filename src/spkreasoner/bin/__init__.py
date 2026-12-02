@@ -7,5 +7,6 @@ __all__ = [
     "eval_interventions",
     "eval_over_reliance",
     "eval_pillar1",
+    "eval_v1_icassp",
     "run_errata",
 ]

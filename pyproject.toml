@@ -17,6 +17,7 @@ dependencies = [
 [project.scripts]
 spkreasoner-metrics = "spkreasoner.bin.compute_metrics:main"
 spkreasoner-errata = "spkreasoner.bin.run_errata:main"
+spkreasoner-v1-parity = "spkreasoner.bin.eval_v1_icassp:main"
 spkreasoner-pillar1 = "spkreasoner.bin.eval_pillar1:main"
 spkreasoner-interventions = "spkreasoner.bin.eval_interventions:main"
 spkreasoner-causal-probe = "spkreasoner.bin.eval_causal_probe:main"

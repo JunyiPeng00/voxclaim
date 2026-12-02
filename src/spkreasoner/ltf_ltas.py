@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import parselmouth
+try:
+    import parselmouth
+except ImportError:  # optional acoustic backend; required only for live Praat LTF/LTAS extraction
+    parselmouth = None  # type: ignore[assignment]
 from sklearn.model_selection import KFold
 
 from .io import iter_jsonl, load_jsonl, write_json, write_jsonl

@@ -1,0 +1,23 @@
+# WeSpeaker-style declarative recipe config for ICASSP v1 (VoxClaim) reproduction & data parity.
+# External dataset/checkpoint paths remain governed solely by configs/paths.yaml.
+
+recipe:
+  corpus: voxceleb1_o
+  version: v1_icassp_decoupled
+  seed: 606060
+  shared_core_layers:
+    - spkreasoner.core
+    - spkreasoner.utils
+    - spkreasoner.dataset
+    - spkreasoner.features
+    - spkreasoner.models
+    - spkreasoner.eval
+    - spkreasoner.system2
+    - spkreasoner.encoder_probe
+
+stages:
+  stage0: environment_diagnostic
+  stage1: b1_calibration_and_7mask_parity
+  stage2: strict_trace_verification_and_errata
+  stage3: e4_dissociation_word_boundary_audit
+  stage4: e5_perlayer_encoder_probe_parity

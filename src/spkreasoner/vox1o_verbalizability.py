@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import parselmouth
+try:
+    import parselmouth
+except ImportError:  # optional acoustic backend; required only for live Praat F0/VQ extraction
+    parselmouth = None  # type: ignore[assignment]
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score, roc_curve
 from sklearn.model_selection import StratifiedKFold

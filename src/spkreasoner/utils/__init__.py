@@ -1,6 +1,11 @@
-"""WeSpeaker-style utilities: atomic I/O, path resolution, calibration, score normalization, and metrics."""
+"""Layer-0 WeSpeaker-style utilities: atomic I/O, paths, calibration, score normalization, and metrics.
+
+Strict layering invariant: `spkreasoner.utils` depends ONLY on Layer-0 primitives (`io`, `paths`,
+`core.*`) and never imports from `system2`, `encoder_probe`, `models`, `bin`, `examples`, or `tools`.
+"""
 from __future__ import annotations
 
+from spkreasoner.core.calibration import CalibrationBundle, LogisticHead, fit_bundle, fit_logistic_head
 from spkreasoner.core.metrics import (
     cllr_from_loglr,
     eer,
@@ -18,7 +23,6 @@ from spkreasoner.core.scores import asnorm_pair_scores, row_cosine, safe_l2_norm
 from spkreasoner.core.traits import t1_score, t1_score_v2, trait_card
 from spkreasoner.io import atomic_torch_save, iter_jsonl, load_jsonl, safe_torch_load, write_json, write_jsonl
 from spkreasoner.paths import load_paths
-from spkreasoner.system2.calibration import CalibrationBundle, LogisticHead, fit_bundle, fit_logistic_head
 
 __all__ = [
     "CalibrationBundle",

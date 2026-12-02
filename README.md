@@ -44,23 +44,21 @@ bash setup_deps.sh                          # installs into ./.deps/reasoner (gi
 layers `./.deps/reasoner` + `./src` onto `PYTHONPATH`, points caches into the repo, and
 sources `secrets.env` (gitignored; see `secrets.env.example`).
 
-## Layout (WeSpeaker-Aligned Architecture)
+## Layout (Strict 5-Layer WeSpeaker-Aligned Architecture)
 ```
 configs/paths.yaml              # Sole external path authority (read-only voxprofile inputs)
-src/spkreasoner/                # Core Python library (never imports examples/ or tools/)
-  bin/                          # Unified CLI entrypoints (compute_metrics, run_errata, eval_pillar1, ...)
-  dataset/                      # Corpus manifests, Kaldi trials, anti-aliased AudioManifestResolver
-  models/                       # Adapters, MHFA/pooling heads, checkpoints, causal LEACE/hook controllers
-  utils/                        # Atomic I/O, paths, calibration, AS-Norm scoring, exact EER/minDCF/PAV Cllr
-  core/                         # Pure math/metrics/residual/traits/errata primitives
-  system2/                      # Verifier, planner, Pillar 1 & 2 engines, Over-Reliance RCT
-  encoder_probe/                # Per-layer encoder probing, training, and causal LEACE/MDL probes
-examples/                       # Multi-stage Kaldi/WeSpeaker-style recipes (--stage / --stop-stage)
-  voxceleb/v1/                  # Legacy VoxCeleb v1 scaffold & E4 local drivers
-  voxceleb/v2/                  # CSL 2.0 6-stage VoxCeleb1-O recipe (conf/, local/, run.sh)
-  non_celebrity/v1/             # Zero-code-change template for non-celebrity corpora (Kaldi/TSV/JSONL)
+src/spkreasoner/                # Core Python library (strict acyclic DAG; never imports examples/ or tools/)
+  core/ & utils/                # Layer 0: atomic I/O, paths, calibration, exact EER/minDCF/PAV Cllr, residual, scores, traits
+  dataset/ & features/          # Layer 1: Kaldi/TSV/JSONL AudioManifestResolver (anti-aliased), T1/T2/T3 feature decomposition
+  models/ & encoder_probe/      # Layer 2: lazy torch models facade, adapters, SVHead, checkpoints, per-layer & causal LEACE/MDL hooks
+  eval/ & system2/              # Layer 3: pure E4 dissociation grounding, strict verifier, Pillar 1/2 engines, Over-Reliance RCT
+  bin/                          # Layer 4: unified CLI entrypoints shared by ICASSP v1 and CSL 2.0 recipes
+examples/                       # Layer 5: Multi-stage WeSpeaker-style recipes (--stage / --stop-stage)
+  voxceleb/v1/                  # Legacy VoxCeleb v1 scaffold (contract-pinned)
+  voxceleb/v1_icassp/           # Decoupled ICASSP v1 (VoxClaim) reproduction & frozen data-parity recipe
+  voxceleb/v2/                  # CSL 2.0 journal 6-stage VoxCeleb1-O recipe (reuses Layers 0-4)
+  non_celebrity/v1/             # Zero-code-change template for non-celebrity corpora (VCTK, CNCeleb, forensic)
+docs/csl2_research_design.md    # CSL 2.0 scientific problem statement, RQ1-RQ4, hypotheses, and component reuse matrix
 tools/                          # Repo-level utilities (check_missing.py)
-tests/                          # Unit, regression, and reorganization contract tests
-env.sh                          # Load LUMI modules + SIF + PYTHONPATH + runtime caches
-setup_deps.sh                   # Install minimal extras into ./.deps/reasoner
+tests/                          # Unit, regression, layer-DAG, and reorganization contract tests
 ```

@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import parselmouth
+try:
+    import parselmouth
+except ImportError:  # optional acoustic backend
+    parselmouth = None  # type: ignore[assignment]
 import torch
 
 from .io import iter_jsonl, load_jsonl, write_json, write_jsonl

@@ -4,15 +4,21 @@ set -euo pipefail
 
 RECIPE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 REPO_ROOT=$(cd -- "$RECIPE_DIR/../../.." && pwd -P)
+DEFAULT_FROZEN="$REPO_ROOT/outputs"
+if [ ! -d "$DEFAULT_FROZEN" ] && [ -d "$REPO_ROOT/../spkreasoner/outputs" ]; then
+  DEFAULT_FROZEN=$(cd -- "$REPO_ROOT/../spkreasoner/outputs" && pwd -P)
+fi
 
 stage=0
 stop_stage=5
 dry_run=false
 config="$RECIPE_DIR/conf/csl2_vox1o.yaml"
-frozen_outputs="$REPO_ROOT/outputs"
+frozen_outputs="$DEFAULT_FROZEN"
 exp_dir="$REPO_ROOT/outputs_v2/voxceleb_v2"
 seed=606060
 max_trials=""
+admissible_thresh_low=-2.5
+admissible_thresh_high=2.5
 
 help_message="Usage: $0 [--stage 0] [--stop-stage 5] [--dry-run true|false] [--config PATH] [--frozen-outputs DIR] [--exp-dir DIR] [--seed 606060]"
 # shellcheck source=local/parse_options.sh
@@ -62,6 +68,7 @@ if [ "$stage" -le 3 ] && [ "$stop_stage" -ge 3 ]; then
   run_cmd python3 -m spkreasoner.bin.eval_interventions build \
     --trials-jsonl "$exp_dir/p2_trials.jsonl" \
     --out-jsonl "$exp_dir/stage3_packets.jsonl" \
+    --admissible-threshold-range "$admissible_thresh_low" "$admissible_thresh_high" \
     --seed "$seed"
 fi
 

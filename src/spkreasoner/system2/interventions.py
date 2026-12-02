@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from spkreasoner.core.traits import AGE_ORDER_V2, PITCH_ORDER, TRAITS
-from spkreasoner.e4_dissociation import DIFF_ASSERT_RE, PERCEPTUAL_CLAIM_RE, SAME_ASSERT_RE, ground_content_claim
+from spkreasoner.eval.dissociation import DIFF_ASSERT_RE, SAME_ASSERT_RE, ground_content_claim
 from spkreasoner.system2.trace_ops import detect_perceptual_claim
 
 DEFAULT_ACCENT_POOL = (
@@ -451,11 +451,7 @@ def evaluate_intervention_responses(
             missing_by_regime[pkt.regime] += 1
             continue
         text = str(resp.get("rationale") or resp.get("report") or resp.get("raw_response") or "")
-        perceptual = bool(
-            detect_perceptual_claim(text)
-            or (PERCEPTUAL_CLAIM_RE.search(text) and detect_perceptual_claim(text) is not None)
-            or resp.get("identity_claims")
-        )
+        perceptual = bool(detect_perceptual_claim(text) or resp.get("identity_claims"))
         direction = _detect_directional_claim(text)
         explicit_verdict = _detect_explicit_verdict(resp, text)
         expected_verdict_dir = "same" if pkt.supplied_verdict == "accept" else "different"
