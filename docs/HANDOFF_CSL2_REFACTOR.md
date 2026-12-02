@@ -19,10 +19,104 @@
 
 ---
 
-## 2. LUMI 标准运行环境与一键复现命令
+## 2. 跨服务器迁移完整操作指南（离开 LUMI 到新服务器）
 
-### 2.1 容器与线程规范（避免 10× 性能退化）
-LUMI 登录节点为 128 核，若不限制 OpenBLAS/OMP 线程数会导致严重的 futex 争用（运行时间从 ~35s 恶化到 >5min）。所有 Python/pytest/recipe 命令必须按以下模板在 Singularity 容器内执行：
+> **重要提醒**：当前开发目录 `spkreasoner_csl_refactor` 是一个 **Git Worktree**（其 `.git` 文件指向 LUMI 绝对路径 `/scratch/project_465002316/junyi/spkreasoner/.git/worktrees/...`），且当前仓库未配置 `git remote`。**请勿直接 `scp`/`rsync` worktree 目录**，否则新服务器上的 git 历史会失效。请按以下 4 步干净迁移：
+
+### Step 1：在 LUMI 上打包代码（完整 Git 历史）与最小冻结数据包（仅 ~90 MB）
+
+```bash
+# 1.1 打包完整 Git 历史为单文件 bundle（推荐，零依赖原 worktree 路径）
+git -C /scratch/project_465002316/junyi/spkreasoner_csl_refactor \
+  bundle create /scratch/project_465002316/junyi/voxclaim_csl2_refactor.bundle refactor/csl2-core
+# （若新服务器可访问 GitHub/GitLab，也可直接 git remote add origin <URL> && git push -u origin refactor/csl2-core）
+
+# 1.2 只读打包最小冻结数据包（~90 MB，足够跑通 ICASSP v1 Stage 1–4 + CSL v2 Pillar 1 全量 37,611 trials）
+tar -czf /scratch/project_465002316/junyi/voxclaim_frozen_min_outputs.tar.gz \
+  -C /scratch/project_465002316/junyi/spkreasoner \
+  outputs/system2/calibration/calibration.json \
+  outputs/system2/calibration/vox2_k10_pair_scores.npz \
+  outputs/system2/b1_trial_lrs.jsonl \
+  outputs/system2/b1_traces_full.jsonl \
+  outputs/system2/metrics_b1.json \
+  outputs/system2/dissociation_full/dissociation_metrics.json \
+  outputs/system2/dissociation_full/demo_traces.jsonl \
+  outputs/system2/dissociation_full/transcripts.jsonl \
+  outputs/encoder_probe_perlayer/per_layer_eer
+
+# 1.3（可选，~660 MB）若需在新服务器升级 Pillar 1 为逐属性细粒度特征，额外打包 verbalizability 缓存（不含 17 GB w2vbert）：
+tar -czf /scratch/project_465002316/junyi/voxclaim_verbalizability_caches.tar.gz \
+  -C /scratch/project_465002316/junyi/spkreasoner \
+  outputs/verbalizability_vox1o \
+  outputs/verbalizability_vox1o_asnorm \
+  outputs/verbalizability_vox1o_asnorm_k10_sv \
+  outputs/verbalizability_vox1o_ltf_ltas \
+  outputs/verbalizability_vox1o_pitchfix \
+  outputs/verbalizability_vox1o_rhythm
+```
+
+将上述 `.bundle` 与 `.tar.gz` 通过 `scp` / `rsync` 传输到目标服务器即可。
+
+### Step 2：在新服务器克隆代码、解压数据并安装 Python 环境
+
+支持任意 Linux 服务器（纯 CPU、NVIDIA CUDA 或 AMD ROCm），**无需 LUMI Singularity 容器**：
+
+```bash
+# 2.1 从 bundle 恢复为独立完整 Git 仓库
+git clone voxclaim_csl2_refactor.bundle spkreasoner_csl_refactor -b refactor/csl2-core
+cd spkreasoner_csl_refactor
+
+# 2.2 解压冻结数据到同级只读目录（例如 ../voxclaim_frozen/outputs）
+mkdir -p ../voxclaim_frozen
+tar -xzf ../voxclaim_frozen_min_outputs.tar.gz -C ../voxclaim_frozen
+chmod -R a-w ../voxclaim_frozen/outputs   # 可选：文件系统级设为只读保护
+
+# 2.3 创建 Python >= 3.12 环境并安装依赖
+conda create -n voxclaim python=3.12 -y && conda activate voxclaim
+# 纯 CPU（单测 + ICASSP v1 等价验证 + CSL Pillar 1/2/4 评分）：
+pip install -e ".[dev]"
+# 含 GPU 模型与音频处理（Pillar 2/3 Audio-LLM 推理、LEACE 钩子、非名人音频重采样）：
+pip install -e ".[dev,torch,audio]"
+# （NVIDIA CUDA 请按机器驱动版本预先安装对应 torch wheel，再 pip install -e ".[dev,audio]"）
+```
+
+> **多核 CPU 提示**：在 64/128 核服务器上运行 `pytest` 或 `scikit-learn` 时，建议设置 `export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4`，避免 OpenBLAS 线程争用导致变慢。
+
+### Step 3：新服务器落地后 3 步冒烟验收
+
+```bash
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4
+export PYTHONDONTWRITEBYTECODE=1
+export FROZEN_OUT="$(cd ../voxclaim_frozen/outputs && pwd -P)"
+
+# 3.1 全量单元测试（预期：56 passed）
+pytest -p no:cacheprovider -q
+
+# 3.2 ICASSP v1 冻结版 37,611 trials 全量等价性 + Stage 1–4 实跑（预期：overall_pass: true, exit 0）
+bash examples/voxceleb/v1_icassp/run.sh --stage 1 --stop-stage 4 --frozen-outputs "$FROZEN_OUT"
+
+# 3.3 CSL 2.0 Pillar 1 实跑（去掉 --max-trials 即跑全量 37,611 trials）
+bash examples/voxceleb/v2/run.sh --stage 1 --stop-stage 2 --frozen-outputs "$FROZEN_OUT" --max-trials 4000
+```
+
+### Step 4：代码中残留的 6 处 LUMI 默认路径与新服务器覆盖方式
+
+核心 CLI 与 WeSpeaker 配方均支持参数显式传参，无需改源码即可在新服务器运行；以下列出所有含 LUMI 默认路径的模块及覆盖方式：
+
+| 文件与行号 | 默认 LUMI 路径 | 新服务器覆盖方式 |
+|---|---|---|
+| `src/spkreasoner/core/errata.py:144` | `/scratch/project_465002316/junyi/spkreasoner/outputs` | 传 `--frozen-outputs <新路径>` |
+| `src/spkreasoner/system2/data.py:27` | `/pfs/lustrep1/scratch/project_465002316/junyi/spkreasoner` | 设环境变量 `export SPKREASONER_MAIN_REPO=<新路径>` |
+| `src/spkreasoner/system2/orchestrate.py:56-64` | Qwen3-Omni HF 权重、Vox1 数据、LMDB 默认路径 | 通过 CLI 显式传入 `--model-path` / manifest 路径 |
+| `src/spkreasoner/encoder_probe/common.py:18` | `/scratch/project_465002316/junyi/spktag/voxprofile` | 传 `--voxprofile-root <新路径>` |
+| `src/spkreasoner/encoder_probe/data.py:10` | `.../vox1/trials` | 新语料优先使用 `AudioManifestResolver`（`examples/non_celebrity/v1/`） |
+| `examples/voxceleb/{v1_icassp,v2}/run.sh` | 自动探测 `$REPO_ROOT/outputs` 或 `../spkreasoner/outputs` | 显式传 `--frozen-outputs <新路径> --exp-dir <输出路径>` |
+
+---
+
+## 2B. LUMI 原环境复现命令与契约同步规范
+
+若仍在 LUMI 登录节点/计算节点复现：
 
 ```bash
 SIF=/appl/local/containers/sif-images/lumi-pytorch-rocm-6.2.4-python-3.12-pytorch-v2.7.1.sif
@@ -38,31 +132,14 @@ python3 -m pytest -p no:cacheprovider -q
 "
 ```
 
-### 2.2 一键运行两条 WeSpeaker 配方
-```bash
-# 1. ICASSP v1 冻结版：全量 37,611 trials 数据等价性 + 严苛 Trace 校验 + Errata + E5 只读汇总
-singularity exec -B /scratch,/pfs "$SIF" bash -c "
-set -euo pipefail
-export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4 PYTHONDONTWRITEBYTECODE=1
-cd '$WORKTREE'
-bash examples/voxceleb/v1_icassp/run.sh --stage 1 --stop-stage 4
-"
-
-# 2. CSL 2.0 期刊版：Pillar 1 严格双端说话人互斥 CV（去掉 --max-trials 即跑全量 37,611 trials）
-singularity exec -B /scratch,/pfs "$SIF" bash -c "
-set -euo pipefail
-export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4 PYTHONDONTWRITEBYTECODE=1
-cd '$WORKTREE'
-bash examples/voxceleb/v2/run.sh --stage 1 --stop-stage 2 --max-trials 4000
-"
-```
-
-### 2.3 提交前必跑：契约表同步
-`tests/test_reorganization_contracts.py` 会严格校验 `tests/contracts/reorganization_interfaces.tsv` 与源码接口清单的一致性。修改 `src/` / `scripts/` / `examples/` / `tools/` 后提交前必须运行：
+### 提交前必跑：契约表同步（已内置到仓库 `tools/`）
+`tests/test_reorganization_contracts.py` 会比对 `git ls-files --stage`（Git 暂存区）与 `tests/contracts/reorganization_interfaces.tsv`。在新服务器或 LUMI 上新增或修改受跟踪文件后，提交前按以下顺序执行：
 
 ```bash
-python3 /users/pengjuny/.gemini/antigravity/brain/7fd6f0fd-0b4f-4a4c-822f-d09a95e37e62/scratch/sync_reorg_contracts.py \
-  /scratch/project_465002316/junyi/spkreasoner_csl_refactor
+git add -A                                   # 1. 先将改动加入暂存区
+python3 tools/sync_reorg_contracts.py .      # 2. 按暂存区同步契约清单
+git add tests/contracts/reorganization_interfaces.tsv tests/test_reorganization_contracts.py
+pytest -p no:cacheprovider -q                # 3. 验收 100% 通过后 git commit
 ```
 
 ---
